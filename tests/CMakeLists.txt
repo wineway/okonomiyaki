@@ -1,4 +1,9 @@
-foreach(component IN ITEMS memory runtime concurrency future shards transport local budgets ingress batch poller)
+set(components memory arena runtime concurrency future shards transport local budgets ingress batch poller)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND components worker_heap)
+endif()
+
+foreach(component IN LISTS components)
     add_executable(okonomiyaki_${component}_test ${component}.cpp)
     target_link_libraries(okonomiyaki_${component}_test PRIVATE okonomiyaki::okonomiyaki)
     add_test(NAME ${component} COMMAND okonomiyaki_${component}_test)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <okonomiyaki/memory/shard_resource.hpp>
 #include <okonomiyaki/runtime/poller.hpp>
 #include <okonomiyaki/runtime/task.hpp>
 
@@ -37,7 +38,8 @@ struct queued_job final : queued_entry, result_state<T> {
     static constexpr bool trivial = std::is_trivially_destructible_v<Factory>;
     [[no_unique_address]] std::conditional_t<trivial, Factory, std::optional<Factory>> factory;
 
-    explicit queued_job(Factory&& fn) : result_state<T>(phase::queued), factory(std::move(fn)) {}
+    explicit queued_job(Factory&& fn, worker_context* home = nullptr)
+        : result_state<T>(phase::queued, home), factory(std::move(fn)) {}
 
     Factory& callable() noexcept {
         if constexpr (trivial) {
@@ -47,12 +49,19 @@ struct queued_job final : queued_entry, result_state<T> {
         }
     }
 
-    std::coroutine_handle<> finish() noexcept {
+    std::coroutine_handle<> finish_job() noexcept {
         if constexpr (!trivial) {
             factory.reset();
         }
-        return this->finish_job();
+        return result_state<T>::finish_job();
     }
+};
+
+// A local prebuilt task already owns a ready node in its frame.
+template <class T>
+struct prebuilt_job final : root_completion, result_state<T> {
+    explicit prebuilt_job(worker_context& local) noexcept
+        : result_state<T>(phase::queued, &local) {}
 };
 
 // A record makes a round trip. The destination owns it from request
@@ -95,6 +104,9 @@ struct scheduler_options {
     std::size_t inbox_budget = 16;
     std::size_t future_reclaim_budget = 32;
     poller_factory make_pollers = {};
+    // Fixed bytes per worker after CPU and NUMA placement. Must be a positive
+    // multiple of shard_resource::page_size. Exhaustion throws std::bad_alloc.
+    std::size_t memory_per_shard = 16 * 1024 * 1024;
 };
 
 struct transport_stats {
@@ -114,6 +126,7 @@ struct transport_stats {
     std::size_t inbox_admissions = 0;
     std::size_t inbox_deferrals = 0;
     std::size_t future_reclaimed = 0;
+    std::size_t frames_reclaimed = 0;
 };
 
 struct frame_pool_stats {
@@ -126,6 +139,7 @@ namespace this_shard {
 // Valid only on a scheduler worker. The resource must stay on its owning shard.
 [[nodiscard]] std::size_t id();
 [[nodiscard]] std::pmr::memory_resource* resource();
+[[nodiscard]] memory::arena_stats memory_stats();
 [[nodiscard]] frame_pool_stats frame_stats();
 [[nodiscard]] transport_stats transport();
 } // namespace this_shard
@@ -151,7 +165,7 @@ public:
             throw std::runtime_error("scheduler is closed");
         }
 
-        auto* worker = detail::current_worker;
+        auto* worker = detail::dispatcher.worker;
         const bool own = worker && worker->owner == this;
         if (own && worker->id != shard_id && options_.ring_capacity) {
             using job = detail::remote_job<Factory, result_type>;
@@ -165,13 +179,13 @@ public:
         }
 
         using job = detail::queued_job<Factory, result_type>;
-        auto item = detail::make_state<job>(std::move(factory));
+        auto* local = own && worker->id == shard_id ? worker : nullptr;
+        auto item = detail::make_state<job>(std::move(factory), local);
         item->launch = &launch_queued<Factory, result_type>;
-        item->complete = &complete_queued<Factory, result_type>;
+        item->complete = &complete_queued<job, result_type>;
         future<result_type> result{*item};
-        if (own && worker->id == shard_id) {
-            item->home = worker;
-            worker->ready.push(*item);
+        if (local) {
+            detail::dispatcher.enqueue(*item);
         } else {
             post(shard_id, *item, *item, false);
         }
@@ -182,6 +196,21 @@ public:
 
     template <class T>
     future<T> submit(std::size_t shard_id, task<T> work) {
+        auto* worker = detail::dispatcher.worker;
+        if (worker && worker->owner == this && worker->id == shard_id && work.handle_ &&
+            !work.handle_.promise().started()) [[likely]] {
+            if (!accepting_.load(std::memory_order_acquire)) [[unlikely]] {
+                throw std::runtime_error("scheduler is closed");
+            }
+            using job = detail::prebuilt_job<T>;
+            auto item = detail::make_state<job>(*worker);
+            item->complete = &complete_queued<job, T>;
+            auto& promise = std::exchange(work.handle_, {}).promise();
+            promise.destination = static_cast<detail::root_completion*>(item.get());
+            detail::dispatcher.enqueue(promise.node);
+            return future<T>{*item.release()};
+        }
+        // Preserve remote routing and report a consumed task through its Future.
         return submit(shard_id, [work = std::move(work)]() mutable { return std::move(work); });
     }
 
@@ -216,7 +245,7 @@ public:
                 using job = detail::queued_job<bound, result_type>;
                 auto item = detail::make_state<job>(std::move(fn));
                 item->launch = &launch_queued<bound, result_type>;
-                item->complete = &complete_queued<bound, result_type>;
+                item->complete = &complete_queued<job, result_type>;
                 results.push_back(future<result_type>{*item});
                 if (last) {
                     std::construct_at(&last->inbound, item.get());
@@ -246,7 +275,7 @@ private:
     template <class T>
     static void launch(task<T> work, detail::root_completion& owner) {
         if (!work.handle_ || work.handle_.promise().started()) [[unlikely]] {
-            throw std::logic_error("task was already consumed");
+            detail::throw_consumed_task();
         }
         work.handle_.promise().destination = &owner;
         std::exchange(work.handle_, {}).resume();
@@ -259,9 +288,9 @@ private:
             launch(std::invoke(item.callable()), item);
             return;
         } catch (...) {
-            item.error = std::current_exception();
+            item.store_error(std::current_exception());
         }
-        item.finish().resume();
+        item.finish_job().resume();
     }
 
     // Returning from here destroys the suspended frame before the caller
@@ -272,21 +301,21 @@ private:
         return work.await_resume();
     }
 
-    template <class Factory, class T>
+    template <class Job, class T>
     static std::coroutine_handle<> complete_queued(detail::root_completion* entry,
                                                    std::coroutine_handle<> frame) noexcept {
-        auto& item = *static_cast<detail::queued_job<Factory, T>*>(entry);
+        auto& item = *static_cast<Job*>(entry);
         try {
             if constexpr (std::is_void_v<T>) {
                 take_result<T>(frame);
-                item.value.emplace(true);
+                item.store_value();
             } else {
-                item.value.emplace(take_result<T>(frame));
+                item.store_value(take_result<T>(frame));
             }
         } catch (...) {
-            item.error = std::current_exception();
+            item.store_error(std::current_exception());
         }
-        return item.finish();
+        return item.finish_job();
     }
 
     template <class Factory, class T>
@@ -343,7 +372,7 @@ private:
     }
 
     struct shard;
-    friend class detail::future_pool;
+    friend class detail::shard_storage;
     friend void detail::respond(detail::message&) noexcept;
     friend void detail::resume_on(detail::worker_context&, detail::ready_node&) noexcept;
     void send(std::size_t id, detail::message& message, bool response) noexcept;

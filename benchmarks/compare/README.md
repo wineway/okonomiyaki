@@ -1,6 +1,7 @@
 # C++ 协程调度器与跨分片批处理
 
-本页记录跨分片批处理阶段的数据。后续改动见[分片内调度三阶段实测](local.md)及[普通函数调用基准](calls.md)。
+本页记录跨分片批处理阶段的数据。最新的分片内测试见[调度与分配实测](runtime-hot.md)。
+早期记录包括[分片内调度三阶段实测](local.md)、[普通函数调用基准](calls.md)和[分片预分配内存](memory.md)。
 
 [跨分片数据](results/batched.csv) · [分配与通知计数](results/batched-counts.csv) · [外部投递对照](results/batched-external.csv) · [五库数据](results/batch-schedulers.csv) · [复现方法](#复现)
 
@@ -57,7 +58,7 @@
 
 - [SPSC 环](../../src/queues.hpp)的每个槽位持有一批消息的首尾指针，一次发布整批，接收端一次回收当前可见的槽位。满环后按原顺序进入溢出队列。
 - [调度循环](../../src/scheduler.cpp)为请求和响应各用一条环。同一目标的两类消息可共用一次唤醒状态更新。本次共更新 8,192 次，较逐条发布的 65,536 次减少 87.5%。只有目标线程已休眠才调用 `notify_one()`，实际通知次数受系统调度影响。
-- [任务记录](../../include/okonomiyaki/runtime/scheduler.hpp)在发起分片分配，复用工厂存储空间携带值或异常，回到原分片后兑现 Promise 并回收。任务记录和 [Future 的共享状态](../../include/okonomiyaki/runtime/detail/future_pool.hpp)分别从独立的 16 KiB 存储区分配。本次两池各申请一次上游内存。计数不包含协程帧、用户对象或标准库桥接状态。超过 1,024 字节或对齐要求超过 `max_align_t` 的块直接使用上游资源。
+- [任务记录](../../include/okonomiyaki/runtime/scheduler.hpp)在发起分片分配，复用工厂存储空间携带值或异常，回到原分片后兑现 Promise 并回收。任务记录和 [Future 的共享状态](../../include/okonomiyaki/runtime/detail/shard_storage.hpp)在本次测试版本中分别从独立的 16 KiB 存储区分配。两池各申请一次上游内存。计数不包含协程帧、用户对象或标准库桥接状态。超过 1,024 字节或对齐要求超过 `max_align_t` 的块直接使用上游资源。当前版本见[分片内存区](../../README.md#使用本地内存池)。
 
 ## 外部线程投递对照
 

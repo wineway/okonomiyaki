@@ -50,7 +50,7 @@
 
 1. **本地调度。** [工作线程上下文](../../include/okonomiyaki/runtime/detail/worker.hpp)按 64 字节对齐。就绪队列、配额、挂起计数和本地 Future 池指针集中在一个缓存行内。每轮最多 64 次本地调度。停止信号通过分片事件传递，移除了轮询循环对全局接收状态的重复读取。新提交仍检查关闭状态。
 2. **任务完成。** [协程帧](../../include/okonomiyaki/runtime/task.hpp)记录一个返回目标。直接等待时对称转移给父协程。排队等待时保存父协程的队列节点，省去一层回调。排队和提交任务的完成逻辑集中在[调度器](../../src/scheduler.cpp)，避免在每个协程主体中展开。
-3. **私有分配器。** [Future 状态池](../../include/okonomiyaki/runtime/detail/future_pool.hpp)按实际状态类型申请空间。[本地内存池](../../include/okonomiyaki/memory/local_pool_resource.hpp)对已知尺寸直接定位空闲链表，未命中时进入补充内存的路径。分片内回收不取互斥锁。可移出分片的 Future 保留原子同步。
+3. **私有分配器。** [Future 状态池](../../include/okonomiyaki/runtime/detail/shard_storage.hpp)按实际状态类型申请空间。[本地内存池](../../include/okonomiyaki/memory/local_pool_resource.hpp)对已知尺寸直接定位空闲链表，未命中时进入补充内存的路径。分片内回收不取互斥锁。可移出分片的 Future 保留原子同步。
 4. **跨分片消息。** N × N 矩阵的对角线走本地 FIFO。每条非对角线链路有独立的 SPSC 请求环和响应环，并用 SPSC 链表批量恢复远端等待者、归还跨分片释放的 Future 状态。环满时按批转入[溢出链表](../../src/queues.hpp)，先消费旧槽，再接管溢出内容。四类消息共用一次唤醒状态更新。仅收到跨分片信号时才扫描来源，关闭时另做最终排空。
 
 外部线程和跨调度器没有固定的生产者编号，仍走多生产者收件箱。显式设置 `ring_capacity = 0` 保留旧的收件箱模式。跨调度器、外部释放或发送方已确认停止时，Future 状态使用受锁保护的回收路径，以允许结果比所属线程活得更久。溢出链表复用消息自身，批次反转的成本随积压量增长。

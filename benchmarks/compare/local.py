@@ -1,4 +1,4 @@
-"""Measure single-shard scheduling in fresh processes, rotating the order of builds."""
+"""Measure single-shard scheduling or allocation in fresh processes, rotating build order."""
 
 import argparse
 import csv
@@ -7,8 +7,8 @@ from pathlib import Path
 from statistics import median
 import subprocess
 
-FIELDS = ["workload", "operations", "ns_per_op", "frame_requests", "frame_misses",
-          "future_allocations"]
+TIMING = ["workload", "operations", "ns_per_op"]
+SCHEDULING = [*TIMING, "frame_requests", "frame_misses", "future_allocations"]
 
 
 def measure(binary, cpu):
@@ -17,26 +17,33 @@ def measure(binary, cpu):
         command.append(str(cpu))
     data = subprocess.check_output(command, text=True, timeout=120)
     rows = csv.DictReader(data.splitlines())
-    if rows.fieldnames != FIELDS:
+    if rows.fieldnames not in (TIMING, SCHEDULING):
         raise ValueError(f"Invalid header from {binary}")
     result = {}
     for row in rows:
+        if None in row or None in row.values():
+            raise ValueError(f"Invalid row from {binary}: {row}")
         name = row["workload"]
         timing = float(row["ns_per_op"])
         if not name or name in result or not math.isfinite(timing) or timing <= 0:
             raise ValueError(f"Invalid measurement from {binary}: {row}")
-        if (int(row["operations"]) <= 0 or int(row["future_allocations"]) < 0 or
-                not 0 <= int(row["frame_misses"]) <= int(row["frame_requests"])):
+        if int(row["operations"]) <= 0:
+            raise ValueError(f"Invalid operation count from {binary}: {row}")
+        if rows.fieldnames == SCHEDULING and (
+            int(row["future_allocations"]) < 0
+            or not 0 <= int(row["frame_misses"]) <= int(row["frame_requests"])
+        ):
             raise ValueError(f"Invalid counts from {binary}: {row}")
         result[name] = row
     if not result:
         raise ValueError(f"Empty output from {binary}")
-    return result
+    return rows.fieldnames, result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="current okonomiyaki_local or okonomiyaki_calls executable")
+    parser.add_argument("binary", type=Path,
+                        help="okonomiyaki_local, okonomiyaki_calls or okonomiyaki_memory")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--architecture", type=Path)
     parser.add_argument("--cpu", type=int, help="pin the worker to this CPU")
@@ -50,16 +57,17 @@ def main():
     samples = {name: [] for name, _ in stages}
     operations = None
     with args.output.open("w", newline="") as output:
-        writer = csv.DictWriter(output, ["round", "stage", *FIELDS], lineterminator="\n")
-        writer.writeheader()
+        writer = None
         for index in range(args.rounds):
             offset = index % len(stages)
             for stage, binary in stages[offset:] + stages[:offset]:
-                rows = measure(binary, args.cpu)
+                fields, rows = measure(binary, args.cpu)
                 counts = {name: row["operations"] for name, row in rows.items()}
-                if operations is None:
+                if writer is None:
+                    writer = csv.DictWriter(output, ["round", "stage", *fields], lineterminator="\n")
+                    writer.writeheader()
                     operations = counts
-                if counts != operations:
+                if fields != writer.fieldnames[2:] or counts != operations:
                     raise ValueError(f"Workloads differ in {binary}")
                 samples[stage].append(rows)
                 for row in rows.values():

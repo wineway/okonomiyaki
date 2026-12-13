@@ -3,6 +3,7 @@
 #include "check.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -104,6 +105,8 @@ void check_local_fifo() {
 
 void check_lifecycle() {
     expect_throw<std::invalid_argument>([] { rt::scheduler invalid{0}; });
+    expect_throw<std::invalid_argument>(
+        [] { rt::scheduler invalid{std::numeric_limits<std::size_t>::max()}; });
     expect_throw<std::logic_error>([] { (void)rt::this_shard::id(); });
     expect_throw<std::logic_error>([] { (void)rt::this_shard::resource(); });
 

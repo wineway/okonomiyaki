@@ -1,5 +1,7 @@
 #pragma once
 
+#include <okonomiyaki/memory/detail/size_class.hpp>
+
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -31,7 +33,7 @@ private:
         free_block* next;
     };
     struct chunk;
-    static constexpr std::size_t min_block_size = alignof(std::max_align_t);
+    static constexpr std::size_t min_block_size = detail::min_block_size;
     static_assert(min_block_size >= sizeof(free_block));
     static constexpr auto bin_count = std::bit_width(max_pooled_size / min_block_size);
 
@@ -40,7 +42,8 @@ private:
     }
 
     static constexpr std::size_t bin_index(std::size_t bytes) noexcept {
-        return bytes == 0 ? 0 : std::bit_width((bytes - 1) / min_block_size);
+        static_assert(max_pooled_size < detail::size_classes.size());
+        return detail::size_classes[bytes];
     }
 
     void* allocate_slow(std::size_t bytes, std::size_t alignment);

@@ -19,16 +19,19 @@ target_compile_features(okonomiyaki PUBLIC cxx_std_26)
 target_link_libraries(okonomiyaki PUBLIC Threads::Threads)
 target_sources(okonomiyaki
     PRIVATE
-        src/future_pool.cpp
         src/local_pool_resource.cpp
         src/placement.cpp
         src/scheduler.cpp
+        src/shard_resource.cpp
+        src/shard_storage.cpp
     PUBLIC
         FILE_SET HEADERS
         BASE_DIRS include
         FILES
+            include/okonomiyaki/memory/detail/size_class.hpp
             include/okonomiyaki/memory/local_pool_resource.hpp
-            include/okonomiyaki/runtime/detail/future_pool.hpp
+            include/okonomiyaki/memory/shard_resource.hpp
+            include/okonomiyaki/runtime/detail/shard_storage.hpp
             include/okonomiyaki/runtime/detail/worker.hpp
             include/okonomiyaki/runtime/future.hpp
             include/okonomiyaki/runtime/poller.hpp
@@ -64,6 +67,8 @@ if(OKONOMIYAKI_BUILD_SPDK_EXAMPLE)
 endif()
 
 if(OKONOMIYAKI_BUILD_BENCHMARKS)
+    add_executable(okonomiyaki_memory benchmarks/memory.cpp)
+    target_link_libraries(okonomiyaki_memory PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_bench benchmarks/runtime.cpp)
     target_link_libraries(okonomiyaki_bench PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_calls benchmarks/calls.cpp benchmarks/call_steps.cpp)

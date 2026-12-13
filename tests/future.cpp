@@ -73,6 +73,36 @@ void check_bridge() {
     source.set_value(42);
     CHECK(shared.get() == 42);
     CHECK(shared.get() == 42);
+
+    std::future<void> broken;
+    {
+        rt::promise<void> producer;
+        broken = producer.get_future();
+    }
+    expect_throw<std::future_error>([&] { broken.get(); });
+
+    struct throwing_move {
+        explicit throwing_move(int) {}
+        throwing_move(throwing_move&&) { throw std::domain_error("bridge move"); }
+    };
+    for (bool ready : {false, true}) {
+        rt::promise<throwing_move> producer;
+        if (ready) {
+            producer.set_value(1);
+        }
+        std::future<throwing_move> converted = producer.get_future();
+        if (!ready) {
+            producer.set_value(1);
+        }
+        expect_throw<std::domain_error>([&] { (void)converted.get(); });
+    }
+
+    // An exception pointer can be the successful value, too.
+    auto error_value = std::make_exception_ptr(std::domain_error("value"));
+    rt::promise<std::exception_ptr> pointer;
+    std::future<std::exception_ptr> as_value = pointer.get_future();
+    pointer.set_value(error_value);
+    CHECK(as_value.get() == error_value);
 }
 
 void check_await() {
@@ -160,11 +190,13 @@ void check_concurrent_release() {
         auto value = std::move(values[i]);
         sync.arrive_and_wait();
         // Race completion and release on both sides, with and without a waiter.
-        if (i % 3 == 0) {
+        if (i % 4 == 0) {
             CHECK(value.get() != nullptr);
-        } else if (i % 3 == 1) {
+        } else if (i % 4 == 1) {
             std::future<result> converted = std::move(value);
             CHECK(converted.get() != nullptr);
+        } else if (i % 4 == 2) {
+            std::future<result> discarded = std::move(value);
         }
     }
     producer.join();
@@ -185,12 +217,15 @@ void check_queued_delivery() {
         co_return 42;
     };
     auto timed = scheduler.submit(0, value);
+    auto timed_bridge = scheduler.submit(0, value);
     auto discarded = scheduler.submit(0, value);
     auto delivered = scheduler.submit(0, value);
     auto forwarded = scheduler.submit(0, value).share();
     auto failure =
         scheduler.submit(0, []() -> rt::task<int> { throw std::domain_error("queued failure"); });
     CHECK(timed.wait_for(1ms) == std::future_status::timeout);
+    CHECK(timed_bridge.wait_for(1ms) == std::future_status::timeout);
+    std::future<int> converted = std::move(timed_bridge);
     CHECK(discarded.wait_for(1ms) == std::future_status::timeout);
     discarded = {};
     auto counted = std::make_shared<int>();
@@ -204,6 +239,7 @@ void check_queued_delivery() {
     scheduler.shutdown();
     CHECK(*counted == 1 && counted.use_count() == 1);
     CHECK(timed.get() == 42 && forwarded.get() == 42);
+    CHECK(converted.get() == 42);
     CHECK(delivered.is_ready() && delivered.wait_for(0ns) == std::future_status::ready);
     CHECK(delivered.share().get() == 42);
     expect_throw<std::domain_error>([&] { (void)failure.get(); });

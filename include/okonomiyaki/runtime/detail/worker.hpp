@@ -1,10 +1,10 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <coroutine>
 #include <cstddef>
 #include <stdexcept>
+#include <variant>
 
 namespace okonomiyaki::runtime {
 
@@ -17,11 +17,14 @@ struct ready_node {
     // Only the external inbox has concurrent link writers. Reuse the same
     // word so local scheduling keeps plain pointer operations and frame size.
     union {
+        std::monostate inactive;
         ready_node* next;
         std::atomic<ready_node*> inbound;
     };
 
-    constexpr ready_node() noexcept : next(nullptr) {}
+    // A local tail needs no link. Each transport initializes its own
+    // member before handing a node to another thread.
+    constexpr ready_node() noexcept : inactive{} {}
 };
 
 template <class Node>
@@ -48,14 +51,6 @@ struct intrusive_queue {
         append({&node, &node});
     }
 
-    // Local rotation only. Link before advancing so a single peer works.
-    // The tail link is never read until the next append overwrites it.
-    void rotate(Node& node) noexcept {
-        tail->next = &node;
-        tail = &node;
-        head = head->next;
-    }
-
     Node* pop() noexcept {
         auto* node = head;
         if (node == tail) {
@@ -69,62 +64,73 @@ struct intrusive_queue {
 
 using ready_queue = intrusive_queue<ready_node>;
 
-// One directly addressable block per size. The compiler knows the frame size
-// at most call sites, so a hit needs no division, list walk or allocator call.
-struct frame_slots {
-    static constexpr std::size_t max_size = 1024;
-    std::array<void*, max_size / sizeof(void*)> blocks{};
-    std::size_t hits = 0;
+class shard_storage;
 
-    static constexpr bool accepts(std::size_t size) noexcept {
-        return size > 0 && size <= max_size && size % sizeof(void*) == 0;
-    }
-    void*& slot(std::size_t size) noexcept { return blocks[size / sizeof(void*) - 1]; }
-};
-
-class future_pool;
-
-// Place the state used by yield, co_await and Future allocation in one
-// cache line, separate from the transport and pool bookkeeping.
+// Peer workers only need the routing identity. Everything used to move
+// between ready coroutines stays private to the worker executing them.
 struct alignas(64) worker_context {
     scheduler* owner;
     std::size_t id;
+    shard_storage* storage = nullptr;
+};
+
+struct dispatch_state {
+    worker_context* worker = nullptr;
+    shard_storage* frames = nullptr;
     ready_queue ready{};
     std::size_t remaining = 0;
     std::size_t suspended = 0;
-    future_pool* state_storage = nullptr;
 
-    // Starting a queued child and returning to its waiter each count as a
-    // turn. Transfer directly only if that frame would be selected next.
-    std::coroutine_handle<> schedule(ready_node& node) noexcept {
-        if (remaining && ready.empty()) {
+    // The local FIFO stops at tail, so a new tail needs no null link.
+    // Transport batches still use push() to terminate the list.
+    void enqueue(ready_node& node) noexcept { ready.append({&node, &node}); }
+
+    // Queue the node unless it would be picked immediately. Returning
+    // false consumes one turn for the caller to resume it directly.
+    bool defer(ready_node& node) noexcept {
+        if (ready.tail) [[likely]] {
+            ready.tail->next = &node;
+        } else if (remaining) {
             --remaining;
-            return node.handle;
+            return false;
+        } else {
+            ready.head = &node;
         }
-        ready.push(node);
-        return std::noop_coroutine();
+        // A local tail's next link is overwritten before it is ever read.
+        ready.tail = &node;
+        return true;
+    }
+
+    // Queued children and returning parents follow the same FIFO and quota.
+    std::coroutine_handle<> schedule(ready_node& node) noexcept {
+        return defer(node) ? std::noop_coroutine() : node.handle;
     }
 };
 
-extern thread_local constinit worker_context* current_worker;
-extern thread_local constinit frame_slots* current_frames;
+// The executable can address inline TLS directly. Keep a single instance
+// across ELF shared libraries, including clients built with hidden visibility.
+#if defined(__ELF__)
+[[gnu::visibility("default")]] inline thread_local constinit dispatch_state dispatcher{};
+#else
+extern thread_local constinit dispatch_state dispatcher;
+#endif
 
 // Keep exception construction out of the generated coroutine resume functions.
 [[noreturn]] void throw_no_worker();
 
 inline worker_context& here() {
-    if (!current_worker) [[unlikely]] {
+    if (!dispatcher.worker) [[unlikely]] {
         throw_no_worker();
     }
-    return *current_worker;
+    return *dispatcher.worker;
 }
 
 inline bool on_worker() noexcept {
-    return current_worker != nullptr;
+    return dispatcher.worker != nullptr;
 }
 
-inline future_pool* future_resource() noexcept {
-    return current_worker ? current_worker->state_storage : nullptr;
+inline shard_storage* current_storage() noexcept {
+    return dispatcher.worker ? dispatcher.worker->storage : nullptr;
 }
 
 } // namespace detail

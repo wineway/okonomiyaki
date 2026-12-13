@@ -27,28 +27,25 @@ struct queued_entry : ready_node, root_completion {
     void (*launch)(queued_entry*) noexcept;
 };
 
+[[noreturn]] void throw_consumed_task();
 void capture_exception(std::exception_ptr& error) noexcept;
 void* allocate_frame(std::size_t bytes);
 void free_frame(void* frame, std::size_t bytes) noexcept;
 
-std::coroutine_handle<> next_turn(worker_context& local, ready_node& current) noexcept;
-
 struct yield_awaiter {
-    // Validate before suspension. No code can migrate the coroutine between
-    // this check and await_suspend, so the transfer itself cannot throw.
+    // Either a ready peer or a remaining turn implies an active worker.
+    // Validate the empty, zero-budget case before suspending so that a task
+    // manually resumed outside the scheduler reports a logic error.
     bool await_ready() const {
-        (void)here();
+        if (!dispatcher.ready.tail && !dispatcher.remaining) {
+            (void)here();
+        }
         return false;
     }
 
     template <class Promise>
-    std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> current) const noexcept {
-        auto& local = *current_worker;
-        if (local.ready.empty() && local.remaining) {
-            --local.remaining;
-            return current;
-        }
-        return next_turn(local, current.promise().node);
+    bool await_suspend(std::coroutine_handle<Promise> current) const noexcept {
+        return dispatcher.defer(current.promise().node);
     }
 
     void await_resume() const noexcept {}
@@ -59,9 +56,6 @@ struct yield_awaiter {
 using continuation =
     std::variant<std::monostate, std::coroutine_handle<>, ready_node*, root_completion*>;
 
-std::coroutine_handle<> finish_scheduled(const continuation& destination,
-                                         std::coroutine_handle<> frame) noexcept;
-
 struct final_awaiter {
     bool await_ready() const noexcept { return false; }
 
@@ -71,7 +65,15 @@ struct final_awaiter {
         if (auto* parent = std::get_if<std::coroutine_handle<>>(&destination)) [[likely]] {
             return *parent;
         }
-        return finish_scheduled(destination, frame);
+        if (auto* waiter = std::get_if<ready_node*>(&destination)) {
+            return dispatcher.schedule(**waiter);
+        }
+        if (auto* job = std::get_if<root_completion*>(&destination)) {
+            auto* entry = *job;
+            return entry->complete(entry, frame);
+        }
+        frame.destroy();
+        return std::noop_coroutine();
     }
     void await_resume() const noexcept {}
 };
@@ -120,22 +122,20 @@ public:
         }
 
         static void* operator new(std::size_t size) {
-            auto* cache = detail::current_frames;
-            if (detail::frame_slots::accepts(size) && cache) {
-                auto& slot = cache->slot(size);
-                if (slot) {
-                    ++cache->hits;
-                    return std::exchange(slot, nullptr);
+            auto* cache = detail::dispatcher.frames;
+            if (detail::frame_slots::accepts(size) && cache) [[likely]] {
+                if (auto* ptr = cache->slots.slot(size).take()) [[likely]] {
+                    ++cache->slots.hits;
+                    return ptr;
                 }
             }
             return detail::allocate_frame(size);
         }
         static void operator delete(void* ptr, std::size_t size) noexcept {
-            auto* cache = detail::current_frames;
-            if (detail::frame_slots::accepts(size) && cache) {
-                auto& slot = cache->slot(size);
-                if (!slot) {
-                    slot = ptr;
+            auto* cache = detail::dispatcher.frames;
+            if (detail::frame_slots::accepts(size) && cache) [[likely]] {
+                if (detail::frame_owner(ptr, size) == cache &&
+                    cache->slots.slot(size).put(ptr, cache->slots.extra_limit)) [[likely]] {
                     return;
                 }
             }
@@ -191,7 +191,7 @@ public:
     bool await_ready() const noexcept { return false; }
     handle_type await_suspend(std::coroutine_handle<> parent) const {
         if (!handle_ || handle_.promise().started()) {
-            throw std::logic_error("task was already consumed");
+            detail::throw_consumed_task();
         }
         handle_.promise().destination = parent;
         return handle_;
@@ -227,13 +227,13 @@ public:
 
     template <class P>
     std::coroutine_handle<> await_suspend(std::coroutine_handle<P> parent) {
-        auto& worker = here();
+        (void)here();
         if (!child_.handle_ || child_.handle_.promise().started()) {
-            throw std::logic_error("task was already consumed");
+            detail::throw_consumed_task();
         }
         auto& child = child_.handle_.promise();
         child.destination = &parent.promise().node;
-        return worker.schedule(child.node);
+        return dispatcher.schedule(child.node);
     }
 
     T await_resume() const { return child_.await_resume(); }

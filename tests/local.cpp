@@ -14,6 +14,33 @@ rt::task<int> answer() {
     co_return 42;
 }
 
+rt::task<std::unique_ptr<int>> record(std::vector<int>& trace, std::shared_ptr<int> value) {
+    trace.push_back(*value);
+    co_await rt::this_shard::yield();
+    trace.push_back(*value + 3);
+    co_return std::make_unique<int>(*value);
+}
+
+rt::task<> check_prebuilt(rt::scheduler& scheduler) {
+    std::vector<int> trace;
+    auto first = scheduler.submit(0, [&]() -> rt::task<> {
+        trace.push_back(1);
+        co_return;
+    });
+    auto value = std::make_shared<int>(2);
+    std::weak_ptr<int> lifetime = value;
+    auto second = scheduler.submit(0, record(trace, std::move(value)));
+    scheduler.submit(0, record(trace, std::make_shared<int>(3))); // Discard before launch.
+    CHECK(trace.empty() && !second.is_ready());
+    co_await rt::this_shard::yield();
+    CHECK(!lifetime.expired());
+    trace.push_back(4);
+    auto result = co_await std::move(second);
+    CHECK(*result == 2 && lifetime.expired());
+    CHECK((trace == std::vector{1, 2, 3, 4, 5, 6}));
+    co_await std::move(first);
+}
+
 rt::task<> check_fifo(rt::scheduler& scheduler) {
     std::vector<int> trace;
     const auto frames = rt::this_shard::frame_stats();
@@ -129,7 +156,7 @@ void check_escape(bool pooled) {
     CHECK(escaped.get() == 42);
 }
 
-void check_shutdown() {
+void check_shutdown(bool prebuilt) {
     rt::scheduler scheduler{1};
     rt::promise<void> release;
     std::latch waiting{1};
@@ -138,8 +165,16 @@ void check_shutdown() {
             waiting.count_down();
             co_await release.get_future();
         };
-        co_await scheduler.submit(0, [&]() -> rt::task<> { co_await await_release().queued(); });
+        auto child = [&]() -> rt::task<> {
+            co_await await_release().queued();
+        };
+        if (prebuilt) {
+            co_await scheduler.submit(0, child());
+        } else {
+            co_await scheduler.submit(0, child);
+        }
         expect_throw<std::runtime_error>([&] { scheduler.submit(0, answer); });
+        expect_throw<std::runtime_error>([&] { scheduler.submit(0, answer()); });
         co_return 42;
     });
     waiting.wait();
@@ -221,24 +256,73 @@ rt::task<> check_queued(rt::scheduler& scheduler) {
     CHECK(rt::this_shard::transport().future_allocations == before.future_allocations);
 }
 
-// A rotated node can still point at its old successor. Removing the tail
+// A requeued node can still point at its old successor. Removing the tail
 // must end the queue, even when that successor has already been dispatched.
 void check_last_peer() {
-    rt::detail::ready_queue ready;
+    rt::detail::dispatch_state queue;
+    auto& ready = queue.ready;
     rt::detail::ready_node a, b, c;
+    queue.remaining = 1;
+    CHECK(!queue.defer(a));
+    CHECK(queue.remaining == 0 && ready.empty());
+    CHECK(queue.defer(a));
+    CHECK(ready.pop() == &a);
+    queue.remaining = 1;
     ready.push(a);
     ready.push(b);
     CHECK(ready.pop() == &a);
-    CHECK(ready.head == &b);
-    ready.rotate(a); // b starts running, a becomes the only queued node.
+    CHECK(queue.defer(a));
+    CHECK(ready.pop() == &b);
     CHECK(ready.pop() == &a);
     CHECK(ready.empty() && !ready.tail);
     ready.push(b);
-    ready.rotate(a);
+    CHECK(queue.defer(a));
+    CHECK(ready.pop() == &b);
     ready.push(c);
     CHECK(ready.pop() == &a);
     CHECK(ready.pop() == &c);
     CHECK(ready.empty() && !ready.tail);
+}
+
+void check_rotation_budget() {
+    std::size_t polls = 0;
+    rt::scheduler_options options;
+    options.make_pollers = [&](std::size_t) {
+        std::vector<rt::poller> pollers;
+        pollers.emplace_back([&](rt::poll_phase phase) noexcept {
+            ++polls;
+            return phase == rt::poll_phase::draining ? rt::poll_result::drained
+                                                     : rt::poll_result::idle;
+        });
+        return pollers;
+    };
+    rt::scheduler scheduler{1, options};
+    // Cross the quota both within a round of peers and at its boundary.
+    for (std::size_t peers : {1U, 2U, 63U, 64U, 65U, 129U}) {
+        scheduler
+            .submit(0,
+                    [&, peers]() -> rt::task<> {
+                        const auto start = polls;
+                        std::size_t turns = 0;
+                        std::vector<rt::future<void>> tasks;
+                        for (std::size_t id = 0; id < peers; ++id) {
+                            tasks.push_back(scheduler.submit(0, [&, id]() -> rt::task<> {
+                                for (std::size_t round = 0; round < 128; ++round) {
+                                    CHECK(turns == round * peers + id);
+                                    // The submitting parent consumed the first turn.
+                                    CHECK(polls == start + (turns + 1) / 64);
+                                    ++turns;
+                                    co_await rt::this_shard::yield();
+                                }
+                            }));
+                        }
+                        for (auto& task : tasks) {
+                            co_await std::move(task);
+                        }
+                        CHECK(turns == 128 * peers);
+                    })
+            .get();
+    }
 }
 
 void check_rotation() {
@@ -329,16 +413,19 @@ int main() {
     check_yield_without_worker();
     {
         rt::scheduler scheduler{1};
+        scheduler.submit(0, check_prebuilt(scheduler)).get();
         scheduler.submit(0, check_fifo(scheduler)).get();
         scheduler.submit(0, check_errors(scheduler)).get();
         scheduler.submit(0, check_queued(scheduler)).get();
     }
     check_escape(false);
     check_escape(true);
-    check_shutdown();
+    check_shutdown(false);
+    check_shutdown(true);
     check_turn_budget();
     check_frame_slots();
     check_last_peer();
     check_rotation();
+    check_rotation_budget();
     check_abandoned();
 }

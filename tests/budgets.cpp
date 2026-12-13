@@ -108,9 +108,16 @@ void check_external_returns(std::size_t budget) {
     auto owner = scheduler.submit(0, [&]() -> rt::task<> {
         entered.count_down();
         resume.wait();
-        // All allocations are in the same turn. Even the first one after a
-        // burst can only recycle one slice. Check the partial tail too.
-        for (std::size_t i = 1; i <= 5; ++i) {
+        // Allocating in the current turn must not poll the external stack.
+        rt::promise<void> before_poll;
+        CHECK(transport().future_reclaimed == 0);
+        while (!transport().future_reclaimed) {
+            co_await rt::this_shard::yield();
+        }
+        // The event loop takes one slice. Subsequent allocations may only
+        // recycle one private slice each, including the partial tail.
+        CHECK(transport().future_reclaimed == budget);
+        for (std::size_t i = 2; i <= 5; ++i) {
             rt::promise<void> next;
             next.set_value();
             CHECK(transport().future_reclaimed == std::min(count, i * budget));

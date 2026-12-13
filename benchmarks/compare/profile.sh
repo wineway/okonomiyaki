@@ -24,7 +24,7 @@ case "$mode" in
         ;;
 esac
 
-for suite in calls local; do
+for suite in calls local memory; do
     files=("$root/benchmarks/$suite.cpp")
     if [[ $suite == calls ]]; then
         files+=("$root/benchmarks/call_steps.cpp")
@@ -56,7 +56,7 @@ directory = Path(sys.argv[1])
 with (directory / 'instructions.csv').open('w') as output:
     writer = csv.writer(output, lineterminator='\n')
     writer.writerow(['suite', 'workload', 'operations', 'instructions', 'instructions_per_op'])
-    for suite in ('calls', 'local'):
+    for suite in ('calls', 'local', 'memory'):
         with (directory / f'{suite}.simulated.csv').open() as results:
             for index, row in enumerate(csv.DictReader(results), 1):
                 profile = directory / f'{suite}.cg.{index}'

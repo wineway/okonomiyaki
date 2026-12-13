@@ -1,6 +1,6 @@
 #pragma once
 
-#include <okonomiyaki/runtime/detail/future_pool.hpp>
+#include <okonomiyaki/runtime/detail/shard_storage.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -8,11 +8,11 @@
 #include <exception>
 #include <future>
 #include <memory>
-#include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace okonomiyaki::runtime {
 
@@ -21,6 +21,7 @@ class promise;
 
 namespace detail {
 void resume_on(worker_context& home, ready_node& node) noexcept;
+[[noreturn]] void throw_future_error(std::future_errc error);
 
 inline void relax_cpu() noexcept {
 #if defined(__i386__) || defined(__x86_64__)
@@ -55,18 +56,28 @@ struct result_state {
     std::atomic<phase> status;
     std::atomic<unsigned char> owners;
     std::binary_semaphore signal{0};
-    future_pool* storage;
+    shard_storage* storage;
     void (*dispose)(result_state*) noexcept;
-    std::optional<std::conditional_t<std::is_void_v<T>, bool, T>> value;
-    std::exception_ptr error;
-    // On a local submission the producer pre-fills home. Only the consumer
-    // may change it, before publishing a subscription for a different shard.
-    worker_context* home = nullptr;
-    ready_node* continuation = nullptr;
-    std::unique_ptr<std::promise<T>> bridge;
+    using result = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
+    std::variant<std::monostate, result, std::exception_ptr> outcome;
 
-    explicit result_state(phase initial = phase::pending) noexcept
-        : status(initial), owners(initial == phase::queued ? 2 : 1) {}
+    // A standard promise is only instantiated when converting to std::future.
+    struct receiver {
+        virtual void deliver(result_state& source) noexcept = 0;
+        virtual ~receiver() = default;
+    };
+
+    // A single consumer can either suspend or convert its Future, never both.
+    // A local submission pre-fills home. Only the consumer can change it
+    // before publishing a subscription for a different shard.
+    worker_context* home;
+    union {
+        ready_node* continuation = nullptr;
+        receiver* bridge;
+    };
+
+    explicit result_state(phase initial = phase::pending, worker_context* worker = nullptr) noexcept
+        : status(initial), owners(initial == phase::queued ? 2 : 1), home(worker) {}
 
     void release() noexcept {
         auto mode = status.load(std::memory_order_acquire);
@@ -94,51 +105,71 @@ struct result_state {
 
     bool ready() const noexcept { return completed(status.load(std::memory_order_acquire)); }
 
+    static void require_completed(phase mode) {
+        if (!completed(mode)) {
+            throw std::logic_error("future already has a waiter");
+        }
+    }
+
     bool subscribe(phase mode) {
         auto expected = status.load(std::memory_order_acquire);
         if ((expected == phase::pending || expected == phase::queued) &&
             status.compare_exchange_strong(expected, mode, std::memory_order_acq_rel)) {
             return true;
         }
-        if (!completed(expected)) {
-            throw std::logic_error("future already has a waiter");
-        }
+        require_completed(expected);
         return false;
     }
 
-    T take() {
-        if (error) {
-            std::rethrow_exception(error);
+    void forward_to(std::unique_ptr<receiver> target) {
+        auto expected = status.load(std::memory_order_acquire);
+        if (expected == phase::pending || expected == phase::queued) {
+            // The producer may consume and destroy the bridge as soon as
+            // the CAS succeeds. On failure the consumer still owns it.
+            bridge = target.release();
+            if (status.compare_exchange_strong(expected, phase::forwarded,
+                                               std::memory_order_acq_rel)) {
+                return;
+            }
+            target.reset(bridge);
+            continuation = nullptr;
         }
-        if (!value) {
-            throw std::future_error(std::future_errc::broken_promise);
-        }
-        if constexpr (!std::is_void_v<T>) {
-            return std::move(*value);
-        }
+        require_completed(expected);
+        target->deliver(*this);
     }
 
-    void forward() noexcept {
-        try {
-            if constexpr (std::is_void_v<T>) {
-                take();
-                bridge->set_value();
+    template <class... Args>
+    void store_value(Args&&... args) {
+        outcome.template emplace<1>(std::forward<Args>(args)...);
+    }
+
+    void store_error(std::exception_ptr error) noexcept {
+        outcome.template emplace<2>(std::move(error));
+    }
+
+    T take() {
+        if (outcome.index() == 1) [[likely]] {
+            if constexpr (!std::is_void_v<T>) {
+                return std::move(std::get<1>(outcome));
             } else {
-                bridge->set_value(take());
+                return;
             }
-        } catch (...) {
-            bridge->set_exception(std::current_exception());
         }
-        bridge.reset();
+        if (outcome.index() == 2) {
+            std::rethrow_exception(std::get<2>(outcome));
+        }
+        detail::throw_future_error(std::future_errc::broken_promise);
     }
 
     std::coroutine_handle<> finish_job() noexcept {
         auto mode = status.load(std::memory_order_acquire);
-        if (mode == phase::local_waiter) {
+        if (mode == phase::local_waiter) [[likely]] {
             // Both owners are on this worker. The suspended consumer takes
             // sole ownership and may run next only when nobody is ahead of it.
+            // Only nonlocal waits leave a suspension count for await_resume.
+            auto* node = std::exchange(continuation, nullptr);
             status.store(phase::delivered, std::memory_order_release);
-            return home->schedule(*continuation);
+            return dispatcher.schedule(*node);
         }
         if (mode == phase::queued &&
             status.compare_exchange_strong(mode, phase::delivered, std::memory_order_acq_rel)) {
@@ -155,20 +186,29 @@ struct result_state {
     }
 
     void publish() noexcept {
-        switch (status.exchange(phase::ready, std::memory_order_acq_rel)) {
+        const auto previous = status.exchange(phase::ready, std::memory_order_acq_rel);
+        if (previous != phase::pending) [[unlikely]] {
+            notify(previous);
+        }
+    }
+
+    void notify(phase previous) noexcept {
+        switch (previous) {
         case phase::blocked:
             signal.release();
             break;
         case phase::suspended:
-            if (home == current_worker) {
-                home->ready.push(*continuation);
+            if (home == dispatcher.worker) {
+                dispatcher.enqueue(*continuation);
             } else {
                 resume_on(*home, *continuation);
             }
             break;
-        case phase::forwarded:
-            forward();
+        case phase::forwarded: {
+            std::unique_ptr<receiver> target{bridge};
+            target->deliver(*this);
             break;
+        }
         default:
             break;
         }
@@ -187,7 +227,7 @@ using state_owner = std::unique_ptr<result_state<T>, release_state>;
 
 template <class State, class... Args>
 std::unique_ptr<State, release_state> make_state(Args&&... args) {
-    auto* storage = future_resource();
+    auto* storage = current_storage();
     State* item;
     if (storage) {
         auto* block = static_cast<State*>(storage->allocate<State>());
@@ -226,7 +266,7 @@ class future {
 
     state_type& state() const {
         if (!state_) {
-            throw std::future_error(std::future_errc::no_state);
+            detail::throw_future_error(std::future_errc::no_state);
         }
         return *state_;
     }
@@ -297,25 +337,26 @@ public:
     bool await_suspend(std::coroutine_handle<P> current) {
         auto& s = state();
         auto& local = detail::here();
-        ++local.suspended;
         s.continuation = &current.promise().node;
-        if (s.home == &local) {
-            // The producer cannot run until this coroutine suspends.
+        if (s.home == &local) [[likely]] {
+            // This job cannot run until we suspend. Its own queue entry
+            // or wait keeps the worker alive, just like a queued child.
             s.status.store(phase::local_waiter, std::memory_order_relaxed);
             return true;
         }
         s.home = &local;
         if (s.subscribe(phase::suspended)) {
+            // Only this worker can dispatch the wakeup, after we return.
+            ++detail::dispatcher.suspended;
             return true;
         }
-        --local.suspended;
         s.continuation = nullptr;
         return false;
     }
 
     T await_resume() {
         if (state().continuation) {
-            --state_->home->suspended;
+            --detail::dispatcher.suspended;
         }
         // await_ready, a failed subscription or the resume queue already
         // synchronized with publish. Never enter the blocking wait path here.
@@ -325,11 +366,24 @@ public:
     // Pay for a standard shared state only when the caller explicitly needs one.
     operator std::future<T>() && {
         auto& s = state();
-        s.bridge = std::make_unique<std::promise<T>>();
-        auto result = s.bridge->get_future();
-        if (!s.subscribe(phase::forwarded)) {
-            s.forward();
-        }
+        struct standard_receiver final : state_type::receiver {
+            std::promise<T> target;
+            void deliver(state_type& source) noexcept override {
+                try {
+                    if constexpr (std::is_void_v<T>) {
+                        source.take();
+                        target.set_value();
+                    } else {
+                        target.set_value(source.take());
+                    }
+                } catch (...) {
+                    target.set_exception(std::current_exception());
+                }
+            }
+        };
+        auto bridge = std::make_unique<standard_receiver>();
+        auto result = bridge->target.get_future();
+        s.forward_to(std::move(bridge));
         state_.reset();
         return result;
     }
@@ -348,14 +402,14 @@ class promise {
 
     state_type& state() const {
         if (!state_) {
-            throw std::future_error(std::future_errc::no_state);
+            detail::throw_future_error(std::future_errc::no_state);
         }
         return *state_;
     }
     state_type& writable() const {
         auto& s = state();
         if (s.ready()) {
-            throw std::future_error(std::future_errc::promise_already_satisfied);
+            detail::throw_future_error(std::future_errc::promise_already_satisfied);
         }
         return s;
     }
@@ -381,7 +435,7 @@ public:
     [[nodiscard]] future<T> get_future() {
         (void)state();
         if (std::exchange(retrieved_, true)) {
-            throw std::future_error(std::future_errc::future_already_retrieved);
+            detail::throw_future_error(std::future_errc::future_already_retrieved);
         }
         // A manual promise starts with one owner. The Future cannot escape
         // until this store has completed.
@@ -393,7 +447,7 @@ public:
         requires(!std::is_void_v<T> && std::is_constructible_v<T, U &&>)
     void set_value(U&& value) {
         auto& s = writable();
-        s.value.emplace(std::forward<U>(value));
+        s.store_value(std::forward<U>(value));
         s.publish();
     }
 
@@ -401,7 +455,7 @@ public:
         requires std::is_void_v<T>
     {
         auto& s = writable();
-        s.value.emplace(true);
+        s.store_value();
         s.publish();
     }
 
@@ -410,7 +464,7 @@ public:
         if (!error) {
             throw std::invalid_argument("empty exception");
         }
-        s.error = std::move(error);
+        s.store_error(std::move(error));
         s.publish();
     }
 };
