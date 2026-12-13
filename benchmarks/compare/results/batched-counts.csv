@@ -1,0 +1,5 @@
+profile,requests,request_batches,responses,response_batches,signals,notifications,task_upstream_allocations,future_pool_requests,future_pool_upstream_allocations
+default,32768,4096,32768,4096,8192,2,1,32768,1
+no_batch,32768,32768,32768,32768,65536,1,1,32768,1
+no_states,32768,4096,32768,4096,8192,3,1,0,0
+no_jobs,32768,4096,32768,4096,8192,2,32768,32768,1

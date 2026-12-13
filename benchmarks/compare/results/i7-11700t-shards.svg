@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 922 409" width="922" height="409" role="img" aria-labelledby="title desc">
+<title id="title">跨分片的每请求摊销耗时</title>
+<desc id="desc">两分片各占用一个物理核，横轴为每批请求数，纵轴为纳秒，每条线表示 36 轮中位数。阴影表示第 25 至 75 百分位。每批 1 至 2 个时 Okonomiyaki 领先，4 至 128 个时 Seastar 领先。</desc>
+<rect width="100%" height="100%" fill="#fbfcfe"/>
+<g font-family="DejaVu Sans, sans-serif" font-size="14" fill="#39526a">
+<text x="25.0" y="21.0" text-anchor="start" fill="#39526a" font-weight="700" font-size="15">ns / request</text>
+<path d="M65 338.0 H892" stroke="#d9e3eb"/>
+<text x="55.0" y="343.0" text-anchor="end" fill="#39526a" font-weight="400" font-size="14">0</text>
+<path d="M65 288.0 H892" stroke="#d9e3eb"/>
+<text x="55.0" y="293.0" text-anchor="end" fill="#39526a" font-weight="400" font-size="14">200</text>
+<path d="M65 238.0 H892" stroke="#d9e3eb"/>
+<text x="55.0" y="243.0" text-anchor="end" fill="#39526a" font-weight="400" font-size="14">400</text>
+<path d="M65 188.0 H892" stroke="#d9e3eb"/>
+<text x="55.0" y="193.0" text-anchor="end" fill="#39526a" font-weight="400" font-size="14">600</text>
+<path d="M65 138.0 H892" stroke="#d9e3eb"/>
+<text x="55.0" y="143.0" text-anchor="end" fill="#39526a" font-weight="400" font-size="14">800</text>
+<path d="M65 88.0 H892" stroke="#d9e3eb"/>
+<text x="55.0" y="93.0" text-anchor="end" fill="#39526a" font-weight="400" font-size="14">1000</text>
+<path d="M65 38.0 H892" stroke="#d9e3eb"/>
+<text x="55.0" y="43.0" text-anchor="end" fill="#39526a" font-weight="400" font-size="14">1200</text>
+<text x="86.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">1</text>
+<text x="197.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">2</text>
+<text x="308.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">4</text>
+<text x="419.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">8</text>
+<text x="530.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">16</text>
+<text x="641.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">32</text>
+<text x="752.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">64</text>
+<text x="863.0" y="363.0" text-anchor="middle" fill="#39526a" font-weight="400" font-size="14">128</text>
+<text x="461.0" y="392.0" text-anchor="middle" fill="#39526a" font-weight="700" font-size="14">Requests per batch</text>
+<path d="M476 24 h26" stroke="#115d9b" stroke-width="3"/>
+<text x="510.0" y="29.0" text-anchor="start" fill="#115d9b" font-weight="700" font-size="14">Okonomiyaki</text>
+<polygon points="86,213.00 197,239.09 308,238.14 419,235.06 530,231.59 641,210.56 752,208.44 863,205.52 863,195.65 752,193.86 641,198.54 530,219.71 419,221.08 308,228.85 197,229.96 86,200.82" fill="#115d9b" opacity="0.14"/>
+<polyline points="86,206.89 197,235.50 308,233.60 419,226.56 530,226.14 641,203.68 752,202.41 863,200.91" fill="none" stroke="#115d9b" stroke-width="3.2" stroke-linejoin="round"/>
+<circle cx="86" cy="206.89" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 1 个请求 · 524.42 ns (499.99–548.73)</title></circle>
+<text x="86.0" y="233.0" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">524.4</text>
+<circle cx="197" cy="235.50" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 2 个请求 · 409.99 ns (395.65–432.15)</title></circle>
+<text x="197.0" y="259.1" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">410.0</text>
+<circle cx="308" cy="233.60" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 4 个请求 · 417.58 ns (399.45–436.62)</title></circle>
+<text x="308.0" y="217.8" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">417.6</text>
+<circle cx="419" cy="226.56" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 8 个请求 · 445.75 ns (411.78–467.67)</title></circle>
+<text x="419.0" y="210.1" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">445.8</text>
+<circle cx="530" cy="226.14" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 16 个请求 · 447.42 ns (425.64–473.15)</title></circle>
+<text x="530.0" y="208.7" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">447.4</text>
+<circle cx="641" cy="203.68" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 32 个请求 · 537.29 ns (509.78–557.84)</title></circle>
+<text x="641.0" y="187.5" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">537.3</text>
+<circle cx="752" cy="202.41" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 64 个请求 · 542.36 ns (518.22–576.58)</title></circle>
+<text x="752.0" y="182.9" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">542.4</text>
+<circle cx="863" cy="200.91" r="5.2" stroke="white" fill="#115d9b"><title>Okonomiyaki · 128 个请求 · 548.35 ns (529.91–569.39)</title></circle>
+<text x="863.0" y="184.7" text-anchor="middle" fill="#115d9b" font-weight="700" font-size="14">548.3</text>
+<path d="M646 24 h26" stroke="#c45610" stroke-width="3"/>
+<text x="680.0" y="29.0" text-anchor="start" fill="#c45610" font-weight="700" font-size="14">Seastar</text>
+<polygon points="86,85.07 197,198.93 308,258.99 419,289.08 530,306.93 641,315.54 752,319.94 863,321.81 863,319.75 752,318.35 641,312.30 530,303.37 419,284.89 308,251.03 197,190.61 86,73.66" fill="#c45610" opacity="0.14"/>
+<polyline points="86,81.49 197,196.08 308,256.91 419,287.14 530,306.11 641,315.21 752,319.71 863,321.15" fill="none" stroke="#c45610" stroke-width="3.2" stroke-linejoin="round"/>
+<rect x="81.5" y="76.99" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 1 个请求 · 1026.06 ns (1011.72–1057.35)</title></rect>
+<text x="86.0" y="62.7" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">1,026.1</text>
+<rect x="192.5" y="191.58" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 2 个请求 · 567.67 ns (556.29–589.57)</title></rect>
+<text x="221.0" y="179.6" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">567.7</text>
+<rect x="303.5" y="252.41" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 4 个请求 · 324.34 ns (316.05–347.89)</title></rect>
+<text x="308.0" y="279.0" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">324.3</text>
+<rect x="414.5" y="282.64" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 8 个请求 · 203.45 ns (195.67–212.46)</title></rect>
+<text x="419.0" y="309.1" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">203.4</text>
+<rect x="525.5" y="301.61" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 16 个请求 · 127.57 ns (124.28–138.51)</title></rect>
+<text x="530.0" y="292.4" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">127.6</text>
+<rect x="636.5" y="310.71" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 32 个请求 · 91.15 ns (89.84–102.80)</title></rect>
+<text x="641.0" y="301.3" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">91.1</text>
+<rect x="747.5" y="315.21" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 64 个请求 · 73.15 ns (72.24–78.61)</title></rect>
+<text x="752.0" y="307.3" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">73.1</text>
+<rect x="858.5" y="316.65" width="9" height="9" stroke="white" fill="#c45610"><title>Seastar · 128 个请求 · 67.40 ns (64.77–72.98)</title></rect>
+<text x="863.0" y="308.8" text-anchor="middle" fill="#c45610" font-weight="700" font-size="14">67.4</text>
+<rect x="768" y="17" width="25" height="13" fill="#c4d2df"/>
+<text x="802.0" y="29.0" text-anchor="start" fill="#39526a" font-weight="400" font-size="14">P25–P75</text>
+</g>
+</svg>

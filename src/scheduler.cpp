@@ -1,0 +1,484 @@
+#include <okonomiyaki/runtime/scheduler.hpp>
+
+#include "frame_pool.hpp"
+#include "queues.hpp"
+
+#include <okonomiyaki/memory/local_pool_resource.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <stdexcept>
+#include <thread>
+
+namespace okonomiyaki::runtime {
+namespace detail {
+
+[[noreturn]] void throw_no_worker() {
+    throw std::logic_error("no active okonomiyaki shard");
+}
+
+void apply_placement(const scheduler_options&, std::size_t id);
+
+struct worker_data final : worker_context {
+    frame_pool pool_frames;
+    memory::local_pool_resource pool{std::pmr::new_delete_resource()};
+    std::size_t outstanding = 0;
+    std::unique_ptr<outbox[]> outboxes;
+    outbox* dirty = nullptr;
+    message_queue requests;
+    message_queue responses;
+    ready_node* inbox_head = nullptr;
+    bool poll_inbox = false;
+    memory::local_pool_resource jobs{std::pmr::new_delete_resource()};
+    std::pmr::memory_resource* job_storage;
+    transport_stats stats;
+    bool retiring = false;
+
+    worker_data(scheduler* runtime, std::size_t index, const scheduler_options& options)
+        : worker_context{runtime, index}, pool_frames(options.frames_per_size),
+          job_storage(options.pool_remote_tasks ? &jobs : std::pmr::new_delete_resource()) {}
+
+    ~worker_data() {
+        if (state_storage) {
+            state_storage->detach();
+        }
+    }
+
+    bool has_returns() const noexcept { return state_storage && state_storage->has_backlog(); }
+
+    bool empty() const noexcept {
+        // A deferred inbox slice already put at least one node on ready.
+        return ready.empty() && requests.empty() && responses.empty() && !has_returns();
+    }
+};
+
+thread_local constinit worker_context* current_worker = nullptr;
+thread_local constinit frame_slots* current_frames = nullptr;
+
+worker_data& current() {
+    return static_cast<worker_data&>(here());
+}
+
+std::pmr::memory_resource* job_resource() noexcept {
+    return current().job_storage;
+}
+
+void respond(message& job) noexcept {
+    current_worker->owner->send(job.origin, job, true);
+}
+
+void capture_exception(std::exception_ptr& error) noexcept {
+    error = std::current_exception();
+}
+
+void* allocate_frame(std::size_t bytes) {
+    if (current_worker) {
+        return current().pool_frames.allocate(bytes);
+    }
+    return new_block(bytes);
+}
+
+void free_frame(void* frame, std::size_t bytes) noexcept {
+    if (current_worker) {
+        current().pool_frames.release(frame, bytes);
+    } else {
+        delete_block(frame, bytes);
+    }
+}
+
+std::coroutine_handle<> next_turn(worker_context& local, ready_node& node) noexcept {
+    auto& ready = local.ready;
+    // With budget remaining, yield_awaiter has handled an empty queue.
+    assert(!local.remaining || ready.head);
+    if (local.remaining && ready.head->handle) [[likely]] {
+        --local.remaining;
+        auto next = ready.head->handle;
+        ready.rotate(node);
+        return next;
+    }
+    // Return to the scheduler for a factory or the next inbox poll.
+    ready.push(node);
+    return std::noop_coroutine();
+}
+
+std::coroutine_handle<> finish_scheduled(const continuation& destination,
+                                         std::coroutine_handle<> frame) noexcept {
+    if (auto* waiter = std::get_if<ready_node*>(&destination)) {
+        return current_worker->schedule(**waiter);
+    }
+    if (auto* job = std::get_if<root_completion*>(&destination)) {
+        auto* entry = *job;
+        return entry->complete(entry, frame);
+    }
+    frame.destroy();
+    return std::noop_coroutine();
+}
+
+void resume_on(worker_context& home, ready_node& node) noexcept {
+    if (current_worker && current_worker->owner == home.owner) {
+        auto& local = current();
+        if (local.outboxes) {
+            // The suspended waiter keeps its home shard alive until delivery.
+            const auto id = home.id;
+            local.outboxes[id].continuations.push(node);
+            ++local.stats.remote_resumptions;
+            local.owner->mark_dirty(local, id);
+            return;
+        }
+    }
+    home.owner->post(home.id, node, node, true);
+}
+} // namespace detail
+
+struct alignas(64) scheduler::shard {
+    std::thread worker;
+    std::exception_ptr startup_error;
+    std::unique_ptr<detail::channels[]> incoming;
+    std::atomic<bool> closed{false};
+    // Immutable identity for routing escaped blocks while all workers are live.
+    detail::future_pool* state_storage = nullptr;
+
+    // A promise can be completed without the caller owning the scheduler.
+    // Keep the notification target alive until the last such post returns.
+    std::atomic<std::size_t> resuming{0};
+    detail::inbox_queue inbox;
+
+    // Preserve all reasons if producers race. An external-only submission
+    // need not scan the incoming links from every other shard.
+    enum signal : unsigned { idle = 0, external = 1, remote = 2, parked = 4, stopping = 8 };
+    alignas(64) std::atomic<unsigned> event{idle};
+
+    bool wake(signal reason = external) noexcept {
+        if (event.fetch_or(reason, std::memory_order_release) == parked) {
+            event.notify_one();
+            return true;
+        }
+        return false;
+    }
+
+    void wait(std::size_t& spins, std::size_t limit) noexcept {
+        for (std::size_t i = 0; i < spins; ++i) {
+            if (event.load(std::memory_order_relaxed) != idle) {
+                spins += std::min(spins, limit - spins);
+                return;
+            }
+            detail::relax_cpu();
+        }
+        unsigned expected = idle;
+        if (event.compare_exchange_strong(expected, parked)) {
+            spins = std::max(std::min<std::size_t>(32, limit), spins / 2);
+            event.wait(parked, std::memory_order_acquire);
+        }
+    }
+
+    void collect(detail::worker_data& local, std::size_t count, unsigned reasons) {
+        if (reasons & external) {
+            local.poll_inbox = true;
+        }
+        if ((reasons & remote) && incoming) {
+            detail::intrusive_queue<detail::returned_block> returned;
+            for (std::size_t from = 0; from < count; ++from) {
+                if (from != local.id) {
+                    incoming[from].responses.drain(local.responses);
+                    incoming[from].requests.drain(local.requests);
+                    auto& resumptions = incoming[from].continuations;
+                    if (!resumptions.empty()) {
+                        resumptions.drain(local.ready);
+                    }
+                    auto& returns = incoming[from].returns;
+                    if (!returns.empty()) {
+                        returns.drain(returned);
+                    }
+                }
+            }
+            if (!returned.empty()) {
+                local.state_storage->accept(returned);
+            }
+        }
+    }
+};
+
+bool detail::future_pool::return_to_owner(returned_block& item) noexcept {
+    auto& local = current();
+    auto* runtime = local.owner;
+    // A state can outlive its scheduler. Only route to the exact same pool.
+    // After acknowledging shutdown peers may already have exited.
+    if (!local.outboxes || local.retiring || home_ >= runtime->count_ ||
+        runtime->shards_[home_].state_storage != this) {
+        return false;
+    }
+    local.outboxes[home_].returns.push(item);
+    ++local.stats.remote_frees;
+    runtime->mark_dirty(local, home_);
+    return true;
+}
+
+std::size_t this_shard::id() {
+    return detail::current().id;
+}
+
+std::pmr::memory_resource* this_shard::resource() {
+    return &detail::current().pool;
+}
+
+frame_pool_stats this_shard::frame_stats() {
+    return detail::current().pool_frames.stats();
+}
+
+transport_stats this_shard::transport() {
+    const auto& local = detail::current();
+    auto stats = local.stats;
+    stats.task_upstream_allocations =
+        local.job_storage == &local.jobs ? local.jobs.upstream_allocations() : stats.requests;
+    if (local.state_storage) {
+        stats.future_allocations = local.state_storage->allocations();
+        stats.future_upstream_allocations = local.state_storage->upstream_allocations();
+        stats.future_reclaimed = local.state_storage->reclaimed();
+    }
+    return stats;
+}
+
+scheduler::scheduler(std::size_t shard_count, scheduler_options options)
+    : count_(shard_count), options_(std::move(options)), shards_(std::make_unique<shard[]>(count_)),
+      quiescent_(count_) {
+    if (options_.batch_size == 0) {
+        throw std::invalid_argument("batch_size must be positive");
+    }
+    if (!options_.inbox_budget || !options_.future_reclaim_budget) {
+        throw std::invalid_argument("inbox_budget and future_reclaim_budget must be positive");
+    }
+    if (count_ == 0) {
+        throw std::invalid_argument("scheduler requires at least one shard");
+    }
+    if ((!options_.cpus.empty() && options_.cpus.size() != count_) ||
+        (!options_.numa_nodes.empty() && options_.numa_nodes.size() != count_) ||
+        (options_.prefer_numa_memory && options_.numa_nodes.empty())) {
+        throw std::invalid_argument("placement requires one CPU or NUMA node per shard");
+    }
+    std::latch started(count_);
+    try {
+        for (std::size_t i = 0; i < count_; ++i) {
+            shards_[i].worker = std::thread([this, i, &started] { run(i, started); });
+        }
+        started.wait();
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (shards_[i].startup_error) {
+                std::rethrow_exception(shards_[i].startup_error);
+            }
+        }
+    } catch (...) {
+        close_workers();
+        throw;
+    }
+}
+
+scheduler::~scheduler() {
+    shutdown();
+}
+
+void scheduler::send(std::size_t id, detail::message& item, bool response) noexcept {
+    auto& local = detail::current();
+    auto& box = local.outboxes[id];
+    if (response) {
+        box.responses.push(item);
+        ++local.stats.responses;
+    } else {
+        item.origin = local.id;
+        box.requests.push(item);
+        ++local.outstanding;
+        ++local.stats.requests;
+    }
+    mark_dirty(local, id);
+}
+
+void scheduler::mark_dirty(detail::worker_data& local, std::size_t id) noexcept {
+    auto& box = local.outboxes[id];
+    if (box.count == 0) {
+        box.next = local.dirty;
+        local.dirty = &box;
+    }
+    if (++box.count >= options_.batch_size) {
+        flush(local);
+    }
+}
+
+void scheduler::flush(detail::worker_data& local) noexcept {
+    while (local.dirty) {
+        auto& box = *local.dirty;
+        local.dirty = box.next;
+        box.count = 0;
+        auto& target = shards_[box.target];
+        auto& link = target.incoming[local.id];
+        if (!box.responses.empty()) {
+            link.responses.publish(std::exchange(box.responses, {}));
+            ++local.stats.response_batches;
+        }
+        if (!box.requests.empty()) {
+            link.requests.publish(std::exchange(box.requests, {}));
+            ++local.stats.request_batches;
+        }
+        if (!box.continuations.empty()) {
+            link.continuations.publish(std::exchange(box.continuations, {}));
+            ++local.stats.resumption_batches;
+        }
+        if (!box.returns.empty()) {
+            link.returns.publish(std::exchange(box.returns, {}));
+            ++local.stats.free_batches;
+        }
+        // All lanes are visible before this single release operation. Never
+        // skip it based on a stale load of an already posted event.
+        ++local.stats.signals;
+        local.stats.notifications += target.wake(shard::remote);
+    }
+}
+
+void scheduler::post(std::size_t id, detail::ready_node& first, detail::ready_node& last,
+                     bool continuation) {
+    auto& target = shards_[id];
+    auto* previous = target.inbox.reserve(last, accepting_, continuation);
+    if (continuation) {
+        target.resuming.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (target.inbox.publish(previous, first)) {
+        target.wake();
+    }
+    if (continuation) {
+        target.resuming.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+void scheduler::run(std::size_t id, std::latch& started) {
+    auto& source = shards_[id];
+    detail::worker_data local{this, id, options_};
+    try {
+        detail::apply_placement(options_, id);
+        if (options_.pool_future_states) {
+            local.state_storage = new detail::future_pool(id, options_.future_reclaim_budget);
+            source.state_storage = local.state_storage;
+        }
+        if (count_ > 1 && options_.ring_capacity) {
+            source.incoming = std::make_unique<detail::channels[]>(count_);
+            local.outboxes = std::make_unique<detail::outbox[]>(count_);
+            for (std::size_t from = 0; from < count_; ++from) {
+                if (from != id) {
+                    local.outboxes[from].target = from;
+                    source.incoming[from].requests.initialize(options_.ring_capacity);
+                    source.incoming[from].responses.initialize(options_.ring_capacity);
+                }
+            }
+        }
+    } catch (...) {
+        source.startup_error = std::current_exception();
+        started.count_down();
+        return;
+    }
+    detail::current_worker = &local;
+    detail::current_frames = options_.frames_per_size ? &local.pool_frames.slots : nullptr;
+    started.count_down();
+
+    auto spins = std::min<std::size_t>(128, options_.spin_limit);
+    const auto inbox_budget = options_.inbox_budget;
+    for (;;) {
+        if (source.event.load(std::memory_order_relaxed) != shard::idle) {
+            const auto reasons = source.event.exchange(shard::idle, std::memory_order_acquire);
+            source.collect(local, count_, reasons);
+            if (reasons & shard::stopping) {
+                local.retiring = true;
+                quiescent_.count_down();
+            }
+        }
+        // Continue a sliced batch without another notification. A missing
+        // link will be signalled by the producer when it is ready.
+        if (local.poll_inbox) [[unlikely]] {
+            auto n = source.inbox.drain(local.inbox_head, local.ready, inbox_budget);
+            local.stats.inbox_admissions += n;
+            local.poll_inbox = local.inbox_head && n == inbox_budget;
+            local.stats.inbox_deferrals += local.poll_inbox;
+        }
+        if (local.has_returns()) [[unlikely]] {
+            local.state_storage->reclaim();
+        }
+        if (local.empty()) {
+            if (source.closed.load(std::memory_order_acquire) && !local.suspended &&
+                !local.outstanding) {
+                source.collect(local, count_, shard::remote);
+                if (!local.empty()) {
+                    continue; // Apply the same budgets to the final drain.
+                }
+                if (source.inbox.try_close()) {
+                    break;
+                }
+                // An accepted producer still owes us a link and a wakeup.
+            }
+            source.wait(spins, options_.spin_limit);
+            continue;
+        }
+        // Bound each lane independently: a busy sender cannot starve replies,
+        // ordinary continuations or the next poll of the external inbox.
+        constexpr std::size_t quota = 64;
+        for (std::size_t i = 0; i < quota && !local.responses.empty(); ++i) {
+            auto* reply = local.responses.pop();
+            reply->process(reply);
+            --local.outstanding;
+        }
+        for (std::size_t i = 0; i < quota && !local.requests.empty(); ++i) {
+            auto* request = local.requests.pop();
+            request->process(request);
+        }
+        local.remaining = quota;
+        while (local.remaining && !local.ready.empty()) {
+            --local.remaining;
+            auto* node = local.ready.pop();
+            if (node->handle) {
+                node->handle.resume();
+            } else {
+                auto* entry = static_cast<detail::queued_entry*>(node);
+                entry->launch(entry);
+            }
+        }
+        local.remaining = 0; // Request handlers must not bypass the other lanes.
+        // A partial batch must leave before parking or acknowledging shutdown.
+        if (local.dirty) {
+            flush(local);
+        }
+    }
+    detail::current_frames = nullptr;
+    detail::current_worker = nullptr;
+}
+
+void scheduler::close_workers() noexcept {
+    for (std::size_t i = 0; i < count_; ++i) {
+        auto& target = shards_[i];
+        target.closed.store(true, std::memory_order_release);
+        target.wake();
+    }
+    for (std::size_t i = 0; i < count_; ++i) {
+        auto& target = shards_[i];
+        if (target.worker.joinable()) {
+            target.worker.join();
+        }
+        // After join no suspended waiter remains to start another post.
+        while (target.resuming.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+}
+
+void scheduler::shutdown() {
+    if (detail::current_worker && detail::current_worker->owner == this) {
+        throw std::logic_error("a shard cannot join its own scheduler");
+    }
+    std::call_once(shutdown_once_, [this] {
+        accepting_.store(false, std::memory_order_release);
+        for (std::size_t i = 0; i < count_; ++i) {
+            shards_[i].wake(shard::stopping);
+        }
+        // Each sender must finish its last in-flight ring publication before
+        // receivers may exit. Continuations still keep their home worker alive.
+        quiescent_.wait();
+        close_workers();
+    });
+}
+
+} // namespace okonomiyaki::runtime

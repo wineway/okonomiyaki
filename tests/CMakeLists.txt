@@ -1,0 +1,6 @@
+foreach(component IN ITEMS memory runtime concurrency future shards transport local budgets ingress batch)
+    add_executable(okonomiyaki_${component}_test ${component}.cpp)
+    target_link_libraries(okonomiyaki_${component}_test PRIVATE okonomiyaki::okonomiyaki)
+    add_test(NAME ${component} COMMAND okonomiyaki_${component}_test)
+    set_tests_properties(${component} PROPERTIES TIMEOUT 30)
+endforeach()

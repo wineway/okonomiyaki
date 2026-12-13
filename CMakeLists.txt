@@ -1,0 +1,82 @@
+cmake_minimum_required(VERSION 3.30)
+project(okonomiyaki VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+option(OKONOMIYAKI_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
+option(OKONOMIYAKI_BUILD_BENCHMARKS "Build microbenchmarks" OFF)
+
+find_package(Threads REQUIRED)
+
+add_library(okonomiyaki)
+add_library(okonomiyaki::okonomiyaki ALIAS okonomiyaki)
+target_compile_features(okonomiyaki PUBLIC cxx_std_26)
+target_link_libraries(okonomiyaki PUBLIC Threads::Threads)
+target_sources(okonomiyaki
+    PRIVATE
+        src/future_pool.cpp
+        src/local_pool_resource.cpp
+        src/placement.cpp
+        src/scheduler.cpp
+    PUBLIC
+        FILE_SET HEADERS
+        BASE_DIRS include
+        FILES
+            include/okonomiyaki/memory/local_pool_resource.hpp
+            include/okonomiyaki/runtime/detail/future_pool.hpp
+            include/okonomiyaki/runtime/detail/worker.hpp
+            include/okonomiyaki/runtime/future.hpp
+            include/okonomiyaki/runtime/scheduler.hpp
+            include/okonomiyaki/runtime/task.hpp
+)
+target_compile_options(okonomiyaki PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>
+)
+
+if(OKONOMIYAKI_BUILD_EXAMPLES)
+    add_executable(okonomiyaki_example examples/shards.cpp)
+    target_link_libraries(okonomiyaki_example PRIVATE okonomiyaki::okonomiyaki)
+endif()
+
+if(OKONOMIYAKI_BUILD_BENCHMARKS)
+    add_executable(okonomiyaki_bench benchmarks/runtime.cpp)
+    target_link_libraries(okonomiyaki_bench PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_calls benchmarks/calls.cpp benchmarks/call_steps.cpp)
+    set_target_properties(okonomiyaki_calls PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+    target_link_libraries(okonomiyaki_calls PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_local benchmarks/local.cpp)
+    target_link_libraries(okonomiyaki_local PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_paths benchmarks/paths.cpp)
+    target_link_libraries(okonomiyaki_paths PRIVATE okonomiyaki::okonomiyaki)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(okonomiyaki_external benchmarks/external.cpp)
+        target_link_libraries(okonomiyaki_external PRIVATE okonomiyaki::okonomiyaki)
+    endif()
+endif()
+
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_subdirectory(tests)
+    endif()
+
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+    set(package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/okonomiyaki")
+    configure_package_config_file(cmake/okonomiyakiConfig.cmake.in
+        "${CMAKE_CURRENT_BINARY_DIR}/okonomiyakiConfig.cmake"
+        INSTALL_DESTINATION "${package_dir}")
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/okonomiyakiConfigVersion.cmake"
+        COMPATIBILITY SameMinorVersion)
+    install(TARGETS okonomiyaki EXPORT okonomiyakiTargets FILE_SET HEADERS)
+    install(EXPORT okonomiyakiTargets NAMESPACE okonomiyaki:: DESTINATION "${package_dir}")
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/okonomiyakiConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/okonomiyakiConfigVersion.cmake"
+        DESTINATION "${package_dir}")
+endif()
