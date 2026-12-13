@@ -1,6 +1,6 @@
 # okonomiyaki
 
-一个面向高性能应用的 C++26 基础库。当前提供按分片运行的协程调度器和兼容
+一个面向高性能应用的 C++26 基础库。当前提供按分片运行的协程调度器、外部事件 Poller 和兼容
 `std::pmr` 的单线程内存池。运行时只依赖 C++ 标准库和系统线程库。
 
 ## 快速开始
@@ -171,6 +171,77 @@ for (std::size_t i = 0; i < results.size(); ++i) {
 需要和标准库互操作时可以写 `std::future<int> result = scheduler.submit(...);`，
 或调用 `result.share()` 获得标准共享 future。转换会消费原 future 并创建标准库共享状态。
 
+### 用 Poller 驱动外部事件
+
+将 `scheduler_options::make_pollers` 设为接收分片编号、返回 `std::vector<rt::poller>` 的可复制工厂。
+各分片完成 CPU 和内存策略设置后，在自己的工作线程上并发调用工厂一次。工厂可以使用
+`rt::this_shard::id()` 和本地资源。把后端的所有权移入回调，例如下面的 `Backend` 提供
+`rt::poll_result poll(rt::poll_phase) noexcept`。
+
+```cpp
+#include <okonomiyaki/runtime/scheduler.hpp>
+
+namespace rt = okonomiyaki::runtime;
+
+template <class Backend>
+rt::scheduler_options with_poller() {
+    rt::scheduler_options options;
+    options.make_pollers = [](std::size_t id) {
+        std::vector<rt::poller> list;
+        if (id == 0) {
+            list.emplace_back([source = std::make_unique<Backend>()](rt::poll_phase phase) noexcept {
+                return source->poll(phase);
+            });
+        }
+        return list;
+    };
+    return options;
+}
+```
+
+- 列表在启动时固定。全部分片初始化成功后才开始轮询。工厂抛异常或列表中有空回调时，
+  构造函数会报错，已创建的回调在原分片上销毁。工厂只初始化资源，启动失败时不会调用排空回调。
+- 配有 Poller 的分片持续轮询，即使 `spin_limit = 0` 也可能占满一个核心。未设置工厂或返回空列表的
+  分片沿用自适应等待。每轮先处理跨分片响应和请求，再依次调用每个活跃 Poller 一次，
+  最后执行最多 64 次本地调度并发布剩余跨分片批次。
+- 每次调用都要非阻塞，限制单次处理量，并在回调内处理异常。完成事件时调用对应 Promise 的
+  `set_value()` 或 `set_exception()`。同分片等待者进入 FIFO，有机会在当轮恢复。
+  跨分片恢复沿用原有的 SPSC 批次。
+
+| 阶段 | 回调行为 |
+| --- | --- |
+| `running` | 有进展返回 `busy`，没有事件返回 `idle`。两种情况下一轮都会继续轮询 |
+| `draining` | 首次进入时停止接收新 I/O，继续处理在途操作。即使暂时空闲也要继续返回 `idle`，全部完成后才返回 `drained` |
+
+`shutdown()` 先停止接收新任务，再通知各 Poller 排空。已接收的任务仍可能在排空期间发起 I/O，
+后端应立即拒绝这些新操作并向调用方报告错误。返回 `drained` 后不会再调用该 Poller，捕获的资源
+会一直保留到分片退出，在分片本地资源和 TLS 仍有效时销毁。返回前须完成或取消所有在途操作，
+包括唤醒等待结果的协程。只要还有 Poller 未报告排空，关闭就会继续等待，没有强制超时。
+
+#### 可选的 Mercury 和 SPDK 示例
+
+两个选项默认关闭，可以单独启用。依赖由 pkg-config 查找，非系统安装可通过 `PKG_CONFIG_PATH`
+指定包含相应 `.pc` 文件的目录。两个示例都在单个分片上将 41 加一，通过 `co_await` 取得 42，
+无需物理 NVMe。
+
+- [Mercury 本机回环](examples/mercury.cpp) 需要带 NA SM 和
+  [`HG_Event_progress`、`HG_Event_trigger` 接口](https://github.com/mercury-hpc/mercury/blob/master/src/mercury.h)
+  的 Mercury。它通过 `HG_Addr_self` 发起一次 RPC，每轮最多触发 16 个回调。
+- [SPDK 内存消息](examples/spdk.cpp) 需要 `spdk_thread`、`spdk_env_dpdk` 和 `spdk_syslibs`。
+  示例关闭 PCI 扫描与大页，使用 64 MiB 普通内存。每轮通过
+  [SPDK 线程接口](https://spdk.io/doc/thread_8h.html) 调用一次 `spdk_thread_poll(thread, 8, 0)`，
+  排空时发送退出消息，确认线程退出后销毁。SPDK 环境和线程库是进程级资源，多分片接入时应统一初始化一次。
+
+```sh
+cmake --preset release -B build/events \
+    -DOKONOMIYAKI_BUILD_MERCURY_EXAMPLE=ON \
+    -DOKONOMIYAKI_BUILD_SPDK_EXAMPLE=ON
+cmake --build build/events --target okonomiyaki_mercury okonomiyaki_spdk
+ctest --test-dir build/events -L integration --output-on-failure
+./build/events/okonomiyaki_mercury
+./build/events/okonomiyaki_spdk
+```
+
 ### 分片配置
 
 ```cpp
@@ -194,7 +265,8 @@ void example_placement() {
 | `future_reclaim_budget` | 32 | 每次分配或每轮回收步骤最多处理的归还块数，必须大于 0 |
 | `pool_future_states` | true | 复用分片内创建的 Future 共享状态所需的内存 |
 | `pool_remote_tasks` | true | 从发起分片的 16 KiB 存储区中批量分配跨分片任务记录 |
-| `spin_limit` | 512 | 空闲时自旋的最大循环次数。短等待命中时增加预算，休眠后减少预算。0 直接进入原子等待 |
+| `spin_limit` | 512 | 无活跃 Poller 时空闲自旋的最大循环次数。短等待命中时增加预算，休眠后减少预算。0 直接进入原子等待 |
+| `make_pollers` | 空 | 每分片的外部事件源工厂。返回空列表的分片可休眠 |
 | `frames_per_size` | 64 | 每个分片、每种帧大小的缓存上限，0 关闭缓存 |
 | `cpus` | 空 | Linux 下每个分片绑定一个逻辑 CPU，默认沿用允许的 CPU 集合 |
 | `numa_nodes` | 空 | Linux 下每个分片限制在指定节点的允许 CPU 上，接收队列在绑定后由工作线程分配 |
@@ -204,7 +276,7 @@ void example_placement() {
 CPU 和节点过滤取交集，交集为空、系统不支持所请求的操作或内存策略调用被拒绝时，
 构造函数会回收已启动线程并报错。默认配置无需绑定或设置系统策略。
 
-新增的限额和统计字段改变了 `scheduler_options`、`scheduler` 和 `transport_stats` 的二进制布局，
+Poller 支持改变了 `scheduler_options` 和 `scheduler` 的二进制布局，
 升级时需同时重新编译库与调用方。
 
 ## 使用本地内存池
@@ -274,6 +346,12 @@ target_link_libraries(my_app PRIVATE okonomiyaki::okonomiyaki)
 检查器预设需要编译器和系统提供相应的运行库。微基准测量 64 字节内存的分配与回收、
 单协程让出与恢复、单生产者向两个分片批量提交空任务的平均耗时。建议在相同机器和负载下
 重复运行 `./build/release/okonomiyaki_bench` 比较改动。
+
+`ctest --preset release -R poller` 检查轮询、公平性、排空和启动回滚。
+`./build/release/okonomiyaki_poller 4` 将分片固定到 CPU 4，省略参数可取消绑核。
+输出 1、2、4、8 个 Poller 下的平均空轮耗时，以及从第一个模拟事件源调用 `set_value()`
+到同分片等待者恢复的 P50、P99。时间包含时钟读取开销，外部 RPC 或设备处理时间另计。
+详见[分片 Poller 与调度开销实测](benchmarks/compare/poller.md)。
 
 [单协程让出与外部批量发布实测](benchmarks/compare/coherence.md)记录了指令布局、队尾重试和跨生产者链接。
 升级时请一并重编译库和调用方。在 Linux 上用 `release` 预设构建后，可以按下例比较逐个提交和每批 16 个任务。

@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 option(OKONOMIYAKI_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
+option(OKONOMIYAKI_BUILD_MERCURY_EXAMPLE "Build the Mercury loopback RPC example" OFF)
+option(OKONOMIYAKI_BUILD_SPDK_EXAMPLE "Build the SPDK thread message example" OFF)
 option(OKONOMIYAKI_BUILD_BENCHMARKS "Build microbenchmarks" OFF)
 
 find_package(Threads REQUIRED)
@@ -29,6 +31,7 @@ target_sources(okonomiyaki
             include/okonomiyaki/runtime/detail/future_pool.hpp
             include/okonomiyaki/runtime/detail/worker.hpp
             include/okonomiyaki/runtime/future.hpp
+            include/okonomiyaki/runtime/poller.hpp
             include/okonomiyaki/runtime/scheduler.hpp
             include/okonomiyaki/runtime/task.hpp
 )
@@ -42,6 +45,24 @@ if(OKONOMIYAKI_BUILD_EXAMPLES)
     target_link_libraries(okonomiyaki_example PRIVATE okonomiyaki::okonomiyaki)
 endif()
 
+if(OKONOMIYAKI_BUILD_MERCURY_EXAMPLE OR OKONOMIYAKI_BUILD_SPDK_EXAMPLE)
+    find_package(PkgConfig REQUIRED)
+endif()
+
+if(OKONOMIYAKI_BUILD_MERCURY_EXAMPLE)
+    pkg_check_modules(MERCURY REQUIRED IMPORTED_TARGET mercury)
+    add_executable(okonomiyaki_mercury examples/mercury.cpp)
+    target_link_libraries(okonomiyaki_mercury PRIVATE okonomiyaki::okonomiyaki PkgConfig::MERCURY)
+endif()
+
+if(OKONOMIYAKI_BUILD_SPDK_EXAMPLE)
+    pkg_check_modules(SPDK REQUIRED IMPORTED_TARGET spdk_thread spdk_env_dpdk spdk_syslibs)
+    add_executable(okonomiyaki_spdk examples/spdk.cpp)
+    # DPDK registers drivers (including the ring mempool) in ELF constructors.
+    target_link_options(okonomiyaki_spdk PRIVATE "LINKER:--no-as-needed")
+    target_link_libraries(okonomiyaki_spdk PRIVATE okonomiyaki::okonomiyaki PkgConfig::SPDK)
+endif()
+
 if(OKONOMIYAKI_BUILD_BENCHMARKS)
     add_executable(okonomiyaki_bench benchmarks/runtime.cpp)
     target_link_libraries(okonomiyaki_bench PRIVATE okonomiyaki::okonomiyaki)
@@ -52,6 +73,8 @@ if(OKONOMIYAKI_BUILD_BENCHMARKS)
     target_link_libraries(okonomiyaki_local PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_paths benchmarks/paths.cpp)
     target_link_libraries(okonomiyaki_paths PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_poller benchmarks/poller.cpp)
+    target_link_libraries(okonomiyaki_poller PRIVATE okonomiyaki::okonomiyaki)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(okonomiyaki_external benchmarks/external.cpp)
         target_link_libraries(okonomiyaki_external PRIVATE okonomiyaki::okonomiyaki)

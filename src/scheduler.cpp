@@ -34,15 +34,50 @@ struct worker_data final : worker_context {
     std::pmr::memory_resource* job_storage;
     transport_stats stats;
     bool retiring = false;
+    std::vector<poller> pollers;
+    // The owning vector never moves after initialization. Only this list
+    // shrinks during shutdown, keeping captures alive for accepted tasks.
+    std::vector<poller*> draining;
 
     worker_data(scheduler* runtime, std::size_t index, const scheduler_options& options)
         : worker_context{runtime, index}, pool_frames(options.frames_per_size),
           job_storage(options.pool_remote_tasks ? &jobs : std::pmr::new_delete_resource()) {}
 
     ~worker_data() {
+        // Backends may use this_shard and the local pools in their destructors.
+        retiring = true;
+        pollers.clear();
+        current_frames = nullptr;
+        current_worker = nullptr;
         if (state_storage) {
             state_storage->detach();
         }
+    }
+
+    void init_pollers(const poller_factory& make_pollers) {
+        if (make_pollers) {
+            pollers = make_pollers(id);
+            draining.reserve(pollers.size());
+            for (auto& callback : pollers) {
+                if (!callback) {
+                    throw std::invalid_argument("empty poller");
+                }
+                draining.push_back(&callback);
+            }
+        }
+    }
+
+    bool poll() noexcept {
+        if (!retiring) [[likely]] {
+            for (auto& callback : pollers) {
+                callback(poll_phase::running);
+            }
+            return false;
+        }
+        std::erase_if(draining, [](poller* callback) {
+            return (*callback)(poll_phase::draining) == poll_result::drained;
+        });
+        return draining.empty();
     }
 
     bool has_returns() const noexcept { return state_storage && state_storage->has_backlog(); }
@@ -267,7 +302,11 @@ scheduler::scheduler(std::size_t shard_count, scheduler_options options)
                 std::rethrow_exception(shards_[i].startup_error);
             }
         }
+        start_gate_.count_down();
     } catch (...) {
+        // Also release already created workers if thread creation itself failed.
+        startup_failed_ = true;
+        start_gate_.count_down();
         close_workers();
         throw;
     }
@@ -368,15 +407,29 @@ void scheduler::run(std::size_t id, std::latch& started) {
                 }
             }
         }
+        detail::current_worker = &local;
+        detail::current_frames = options_.frames_per_size ? &local.pool_frames.slots : nullptr;
+        local.init_pollers(options_.make_pollers);
     } catch (...) {
         source.startup_error = std::current_exception();
-        started.count_down();
+    }
+    started.count_down();
+    start_gate_.wait();
+    if (startup_failed_) {
         return;
     }
-    detail::current_worker = &local;
-    detail::current_frames = options_.frames_per_size ? &local.pool_frames.slots : nullptr;
-    started.count_down();
+    if (!local.pollers.empty()) {
+        run_loop<true>(local);
+        // Drained and flushed. Keep servicing accepted work until all peers
+        // finish draining and the ordinary close conditions are satisfied.
+        quiescent_.count_down();
+    }
+    run_loop<false>(local);
+}
 
+template <bool Polling>
+void scheduler::run_loop(detail::worker_data& local) noexcept {
+    auto& source = shards_[local.id];
     auto spins = std::min<std::size_t>(128, options_.spin_limit);
     const auto inbox_budget = options_.inbox_budget;
     for (;;) {
@@ -385,7 +438,9 @@ void scheduler::run(std::size_t id, std::latch& started) {
             source.collect(local, count_, reasons);
             if (reasons & shard::stopping) {
                 local.retiring = true;
-                quiescent_.count_down();
+                if constexpr (!Polling) {
+                    quiescent_.count_down();
+                }
             }
         }
         // Continue a sliced batch without another notification. A missing
@@ -399,7 +454,7 @@ void scheduler::run(std::size_t id, std::latch& started) {
         if (local.has_returns()) [[unlikely]] {
             local.state_storage->reclaim();
         }
-        if (local.empty()) {
+        if (!Polling && local.empty()) {
             if (source.closed.load(std::memory_order_acquire) && !local.suspended &&
                 !local.outstanding) {
                 source.collect(local, count_, shard::remote);
@@ -426,6 +481,9 @@ void scheduler::run(std::size_t id, std::latch& started) {
             auto* request = local.requests.pop();
             request->process(request);
         }
+        // Finish a full pass even if the first source was busy. Promise
+        // completions join the FIFO before this round's ready budget starts.
+        const bool drained = Polling && local.poll();
         local.remaining = quota;
         while (local.remaining && !local.ready.empty()) {
             --local.remaining;
@@ -442,9 +500,10 @@ void scheduler::run(std::size_t id, std::latch& started) {
         if (local.dirty) {
             flush(local);
         }
+        if (drained) {
+            return;
+        }
     }
-    detail::current_frames = nullptr;
-    detail::current_worker = nullptr;
 }
 
 void scheduler::close_workers() noexcept {

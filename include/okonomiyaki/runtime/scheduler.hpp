@@ -1,5 +1,6 @@
 #pragma once
 
+#include <okonomiyaki/runtime/poller.hpp>
 #include <okonomiyaki/runtime/task.hpp>
 
 #include <atomic>
@@ -93,6 +94,7 @@ struct scheduler_options {
     // blocks recycled per allocation or maintenance pass, respectively.
     std::size_t inbox_budget = 16;
     std::size_t future_reclaim_budget = 32;
+    poller_factory make_pollers = {};
 };
 
 struct transport_stats {
@@ -350,12 +352,16 @@ private:
     void post(std::size_t shard_id, detail::ready_node& first, detail::ready_node& last,
               bool continuation);
     void run(std::size_t shard_id, std::latch& started);
+    template <bool Polling>
+    void run_loop(detail::worker_data& local) noexcept;
     void close_workers() noexcept;
 
     const std::size_t count_;
     const scheduler_options options_;
     std::unique_ptr<shard[]> shards_;
     std::atomic<bool> accepting_{true};
+    std::latch start_gate_{1};
+    bool startup_failed_ = false;
     std::latch quiescent_;
     std::once_flag shutdown_once_;
 };
