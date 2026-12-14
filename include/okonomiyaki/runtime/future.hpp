@@ -375,19 +375,31 @@ public:
             // This job cannot run until we suspend. Its own queue entry
             // or wait keeps the worker alive, just like a queued child.
             s.status.store(phase::local_waiter, std::memory_order_relaxed);
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+            detail::dispatcher.set_current(nullptr);
+#endif
             return true;
         }
         s.home = &local;
         if (s.subscribe(phase::suspended)) {
             // Only this worker can dispatch the wakeup, after we return.
             ++detail::dispatcher.suspended;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+            detail::dispatcher.set_current(nullptr);
+#endif
             return true;
         }
         s.continuation = nullptr;
         return false;
     }
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+    [[gnu::always_inline]]
+#endif
     T await_resume() {
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+        detail::dispatcher.mark_resumed();
+#endif
         if (state().continuation) {
             --detail::dispatcher.suspended;
         }

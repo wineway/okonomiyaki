@@ -157,6 +157,9 @@ class [[nodiscard]] when_all_awaiter final
                 }
                 auto& child = item.handle_.promise();
                 child.destination = static_cast<root_completion*>(this);
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+                child.node.parent = parent_;
+#endif
                 batch.append({&child.node, &child.node});
                 ++remaining_;
             }
@@ -229,6 +232,9 @@ class [[nodiscard]] when_all_awaiter final
             if (!traits::tasks || --group.remaining_ == 0) {
                 // This queued callback already took the parent's FIFO turn.
                 // Resumption can destroy the group, so don't touch it again.
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+                dispatcher.set_current(group.parent_);
+#endif
                 group.parent_->handle.resume();
             }
         }
@@ -265,6 +271,11 @@ public:
             const bool pending = wait_next(true);
             if (pending) {
                 ++dispatcher.suspended;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+                if constexpr (!traits::tasks) {
+                    dispatcher.set_current(nullptr);
+                }
+#endif
             }
             if constexpr (!traits::tasks) {
                 return pending;
@@ -273,11 +284,21 @@ public:
         }
         if constexpr (traits::tasks) {
             dispatcher.ready.append(batch);
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+            dispatcher.set_current(nullptr);
+#endif
         }
         return remaining_ != 0;
     }
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+    [[gnu::always_inline]] auto await_resume() {
+        dispatcher.mark_resumed();
+        return collect_all(inputs_);
+    }
+#else
     auto await_resume() { return collect_all(inputs_); }
+#endif
 };
 } // namespace detail
 

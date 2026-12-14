@@ -457,6 +457,185 @@ find_package(okonomiyaki CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE okonomiyaki::okonomiyaki)
 ```
 
+## 采样运行中的协程
+
+在 Linux x86-64 上可以按工作线程的用户态 CPU 时间采样。默认将**协程逻辑栈和当前协程的原生函数栈**拼接，
+最后保留采样瞬间的指令地址。还可以记录**相邻协程之间的普通函数**。三个 CMake 选项默认都关闭，
+业务代码沿用原有调用方式。
+
+```sh
+cmake --preset release \
+    -DOKONOMIYAKI_ENABLE_COROUTINE_STACK=ON \
+    -DOKONOMIYAKI_BUILD_COROUTINE_PROFILER=ON
+cmake --build --preset release
+
+tool=./build/release/okonomiyaki_coro_profiler
+"$tool" record -p 12345 -F 99 --duration 30
+"$tool" script > out.perf
+```
+
+把 `12345` 换成正在运行的目标 PID。`record` 将每次采样写进当前目录的二进制文件 `perf.data`。
+`script` 可以在目标退出后反复运行，标准输出只包含 [perf script](https://man7.org/linux/man-pages/man1/perf-script.1.html)
+格式的文本。采样统计和诊断信息写入标准错误。
+
+- **记录端**需要 Linux 5.17 或更高版本并支持[命名匿名映射](https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html)（`CONFIG_ANON_VMA_NAME`）。
+  开启 `OKONOMIYAKI_ENABLE_COROUTINE_STACK` 后，每个工作线程增加一个 4 KiB 映射页，
+  每个 `ready_node` 增加一个 8 字节的父指针。建页或命名失败时，调度器启动抛出 `std::system_error`。
+  选项改变帧布局，请同时重编库和调用方。CMake 目标及其安装包会传递该编译定义。
+  已开启逻辑栈记录的目标可直接采集末端函数栈。运行时无需链接 libbpf 或 libdw。
+- **采样端**开启 `OKONOMIYAKI_BUILD_COROUTINE_PROFILER`，需要 pkg-config、libbpf 1.0+、
+  [elfutils](https://sourceware.org/elfutils/) 的 libdw 和 libelf 开发包、Linux 用户态头文件、
+  带 BPF 后端的 Clang 和 bpftool。BPF 程序嵌入采样器可执行文件。
+  可用 `-DOKONOMIYAKI_BPF_CLANG=/path/to/clang` 指定编译器。采集时需要与目标位于同一
+  PID 命名空间，能读取其 `/proc` 信息，并有加载 BPF 和[打开 perf 事件](https://man7.org/linux/man-pages/man2/perf_event_open.2.html)
+  的权限，通常涉及 [`CAP_BPF` 和 `CAP_PERFMON`](https://man7.org/linux/man-pages/man7/capabilities.7.html)。
+- **导出端**的 `script` 调用 `PATH` 中的 Linux `perf` 解析文件和符号，无需加载 BPF 或附加目标。
+  `record` 可以独立运行，无需安装 `perf` 命令。
+
+### 采集和离线导出
+
+`-p`（`--pid`）选择目标，`-F`（`--freq`）指定每个分片的频率，默认 99 Hz。
+`--duration` 单位为秒，省略时采集到目标退出或按下 Ctrl+C。
+`-o`（`--output`）和 `-i`（`--input`）可以指定其他文件名。
+
+```sh
+"$tool" record -p 12345 --duration 30 -o run.data
+"$tool" script -i run.data --ns > out.perf
+perf report --stdio -i run.data --max-stack 633
+```
+
+文件采用 Linux 的 [perf.data 格式](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf.data-file-format.txt)，
+可以直接交给 `perf script` 和 `perf report`。采集时逐条写入同目录的私有临时文件，正常结束后发布为指定文件。
+已有的普通文件会移至同名的 `.old` 备份，覆盖上一次备份。请使用普通文件路径。
+
+每个样本都保留线程名、PID/TID、CPU、时间戳、采样周期和从实际 IP 到根协程的调用链。
+默认时间戳显示六位小数，`--ns` 显示九位。`script` 禁用内联展开，栈深上限按 632 个地址和一个用户态标记设置。
+地址列沿用本机 `perf` 的显示方式。实测 5.17 显示用户态帧的文件偏移，7.0 显示运行时地址。
+文件还记录可执行映射及可读取的 ELF build ID，省去了手动保存 `/proc/<pid>/maps` 的步骤。
+文件中没有可执行文件本身。请保留匹配的程序、共享库和调试符号，缺少符号时仍能看到地址，函数名可能显示为 `[unknown]`。
+
+使用 [FlameGraph](https://github.com/brendangregg/FlameGraph/blob/master/stackcollapse-perf.pl)
+时，可以先保留 C++ 原始符号，折叠后再解码，避免带空格和括号的函数名被误解析。
+
+```sh
+"$tool" script --no-demangle | stackcollapse-perf.pl --tid | c++filt > out.folded
+```
+
+这里折叠的权重是 `cpu-clock:u` 的采样周期之和，单位为纳秒。
+原来的无子命令用法仍可直接按**样本数**聚合，输出从根到叶的原始地址。此时若要离线符号化，需自行保存目标的映射信息。
+
+```sh
+"$tool" --pid 12345 --duration 30 > coroutine.folded
+```
+
+### 采样范围
+
+采样器每 250 ms 扫描一次 `/proc/<pid>/maps`，用
+`[anon:okonomiyaki.coro.v1.<tid>]` 定位栈顶页，通过
+[attach cookie](https://docs.ebpf.io/ebpf-library/libbpf/userspace/bpf_program__attach_perf_event_opts/)
+将页地址交给该线程的 BPF 程序。无需解析目标的 TLS 和符号表。两次扫描之间启动又退出的线程可能采不到。
+
+直接等待的子任务、`queued()` 和 `when_all` 的本地子任务都指向等待它们的父协程。
+`submit` 总是创建独立的根。等待 Future 或 `yield()` 挂起时保留父链，恢复后继续记录。
+Poller、调度循环和空闲时栈顶为空。只采样正在执行的链，不跨 `submit` 追溯提交方。
+
+### 协程与普通函数交替调用
+
+例如，协程 A 通过普通函数 `make_B()` 创建并等待协程 B，B 调用普通函数 `bar()`。
+
+```cpp
+rt::task<> B() {
+    bar();
+    co_return;
+}
+
+rt::task<> make_B() {
+    return B();
+}
+
+rt::task<> A() {
+    co_await make_B();
+}
+```
+
+在 `bar()` 中被采样时，`make_B()` 已经返回。
+要保留这一层，请在构建目标程序和运行时库时一同开启 `OKONOMIYAKI_ENABLE_COROUTINE_CALLERS`。
+它会自动开启 `OKONOMIYAKI_ENABLE_COROUTINE_STACK`。采样器会自动识别两种记录格式。
+
+```sh
+cmake --preset release -B build/coro-callers \
+    -DOKONOMIYAKI_ENABLE_COROUTINE_CALLERS=ON \
+    -DOKONOMIYAKI_BUILD_COROUTINE_PROFILER=ON
+cmake --build build/coro-callers
+tool=./build/coro-callers/okonomiyaki_coro_profiler
+"$tool" record -p 12345 --duration 30
+"$tool" script > out.perf
+```
+
+| 目标程序的记录选项 | 采样结果从根到叶的顺序（符号化后） |
+| --- | --- |
+| `STACK` | A → B → bar |
+| `CALLERS` | A → make_B → B → bar |
+| 任一选项，采样时指定 `--coroutine-only` | A → B → bar |
+
+`script` 按照 perf 的惯例**从叶到根**输出。上表第二行的一条样本如下，示例缩短了可执行文件路径。
+
+```text
+example  825777/825778  [008] 150430.423603:   10101010 cpu-clock:u:
+	    560c05080432 bar()+0x32 (/opt/example)
+	    560c05080a80 B() [clone .resume]+0x0 (/opt/example)
+	    560c050805cd make_B()+0xd (/opt/example)
+	    560c05080b90 A() [clone .resume]+0x0 (/opt/example)
+```
+
+四个地址依次为 `bar()` 内的实际 IP、B 的恢复函数入口、`make_B()` 内的调用点和 A 的恢复函数入口。
+如果 `bar()` 又调用了 `baz()`，在 `baz()` 内采样时，前两种模式都会保留 `bar()` 内的调用点。
+采集时指定 `record --coroutine-only` 仅保留协程入口和 `baz()` 内的实际 IP。
+
+开启 `CALLERS` 后，每个子任务在创建时沿帧指针保存最多 8 个中间调用点。即使延迟等待或经过
+`yield()`、`queued()`、`when_all`，只要创建者就是实际等待它的父协程，仍可逐段拼接。
+任务交给另一个协程等待时，采样器跳过原创建者的调用点。帧地址复用时通过创建者编号区分。
+上限为 64 个协程、相邻协程间各 8 个调用点、末端 64 个原生帧（含实际 IP），合计 632 个地址。
+
+**建议仅在诊断构建中开启 `CALLERS`。** 相比只开启 `STACK`，每个任务增加 88 字节的记录。
+CMake 目标会向 GCC 和 Clang 的 C++ 调用方传递 `-fno-inline -fno-omit-frame-pointer`，
+Clang 还会收到 `-fno-optimize-sibling-calls`。GCC 下允许在调度器头文件内继续内联运行时辅助函数。
+这些设置也影响业务代码的优化，具体成本见[开销实测](benchmarks/compare/coroutine_stack.md)。
+请重编涉及调用链的库和程序。强制内联、尾调用优化或缺少帧指针的中间函数可能无法还原。
+`--coroutine-only` 只改变采样行为，运行时仍会按编译选项进行记录。
+
+### 原生回溯与诊断
+
+默认模式在同一次采样中保存寄存器和最多 16 KiB 的用户栈。快照从栈指针下方 128 字节的
+[x86-64 红区](https://gcc.gnu.org/onlinedocs/gcc/x86-Options.html)开始，覆盖函数返回时仍可能用到的寄存器备份。
+采样器用 libdw 按 ELF 展开信息回溯，直到当前协程的恢复函数。
+普通调用的返回地址减一以定位调用点，实际 IP 保持原值。
+采样器不会暂停目标，寄存器和栈内存不会写到输出。需要能读取对应的可执行文件和共享库，
+并保留常规 x86-64 `.eh_frame` 展开信息。采样器优先使用 `.eh_frame_hdr` 索引，
+完全静态链接等场景缺少索引时会从 `.eh_frame` 构建索引。末端函数栈回溯允许省略帧指针。
+内联或尾调用优化消除的原生帧无法还原。
+
+采样端按 GCC 和 [Clang 的帧布局](https://llvm.org/docs/Coroutines.html)
+读取帧首个指针。PIE、共享库和已 strip 的程序都可以采样。
+
+标准错误报告附加的线程、有效样本数和跳过的空栈数。
+
+- 协程链读取失败（`read_errors`）、结束阶段恢复入口已清空（`no_resume`）、协程超过 64 层
+  （`too_deep`）和环形缓冲区已满（`ring_full`）分别计数，整条样本丢弃。`record` 会将这四项之和
+  写入文件，供 `perf report` 显示为 `Total Lost Samples`。空闲样本和保留了部分栈的样本不计入丢样。
+- `native_joined` 统计从普通函数回溯到当前协程的样本。采样点就在协程本体内时无需拼接。
+  无法确认拼接位置（`native_missed`）或原生栈超过 64 层（`native_too_deep`，含实际 IP）时，
+  保留完整协程链、已确认的中间调用点和实际 IP。协程刚切换、缺少展开信息或调用链超出栈快照时
+  都可能出现 `native_missed`。
+- 收到含创建记录的样本后，`callers_joined`、`callers_missed`、`callers_too_deep` 分别统计
+  成功拼接、无法确认和超过 8 层的中间函数段数。一次采样可以包含多段。失败时仅跳过对应段，
+  直接等待且没有中间函数的调用不计入这三项。
+
+同时构建记录端和采样器后，可运行 `ctest --test-dir build/coro-callers -R '^coroutine_'`，
+或将构建目录换成上面的 `build/release`。其中运行时测试无需特权。
+检测到 Python 3、`nm` 和 `strip` 时还会注册真实采样测试，缺少 BPF 或 perf 事件权限时会标记为跳过。
+测试会独立解析二进制样本，检测到 `perf` 命令时还会逐帧核对离线导出的文本。
+
 ## 测试和微基准
 
 将快速开始中配置、构建和测试命令的 `debug` 替换成对应预设即可。

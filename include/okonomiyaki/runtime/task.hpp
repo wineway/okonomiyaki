@@ -34,6 +34,14 @@ void capture_exception(std::exception_ptr& error) noexcept;
 void* allocate_frame(std::size_t bytes);
 void free_frame(void* frame, std::size_t bytes) noexcept;
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+// The initial resumption and every subsequent await_resume run inside the
+// coroutine's resume function. Its physical frame can change after a yield.
+struct initial_awaiter : std::suspend_always {
+    [[gnu::always_inline]] void await_resume() const noexcept { dispatcher.mark_resumed(); }
+};
+#endif
+
 struct yield_awaiter {
     // Either a ready peer or a remaining turn implies an active worker.
     // Validate the empty, zero-budget case before suspending so that a task
@@ -47,10 +55,22 @@ struct yield_awaiter {
 
     template <class Promise>
     bool await_suspend(std::coroutine_handle<Promise> current) const noexcept {
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        const bool queued = dispatcher.defer(current.promise().node);
+        if (queued) {
+            dispatcher.set_current(nullptr);
+        }
+        return queued;
+#else
         return dispatcher.defer(current.promise().node);
+#endif
     }
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+    [[gnu::always_inline]] void await_resume() const noexcept { dispatcher.mark_resumed(); }
+#else
     void await_resume() const noexcept {}
+#endif
 };
 
 // A frame has exactly one completion destination. The FIFO case points to
@@ -65,6 +85,12 @@ struct final_awaiter {
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> frame) const noexcept {
         auto& destination = frame.promise().destination;
         if (auto* parent = std::get_if<std::coroutine_handle<>>(&destination)) [[likely]] {
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+            // A direct task can also be resumed manually outside a worker.
+            if (dispatcher.stack) [[likely]] {
+                dispatcher.set_current(frame.promise().node.parent);
+            }
+#endif
             return *parent;
         }
         if (auto* waiter = std::get_if<ready_node*>(&destination)) {
@@ -72,6 +98,10 @@ struct final_awaiter {
         }
         if (auto* job = std::get_if<root_completion*>(&destination)) {
             auto* entry = *job;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+            // Completion callbacks can destroy the frame or start a different waiter.
+            dispatcher.set_current(nullptr);
+#endif
             return entry->complete(entry, frame);
         }
         frame.destroy();
@@ -114,8 +144,12 @@ public:
     struct promise_type;
     using handle_type = std::coroutine_handle<promise_type>;
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+    struct promise_type : detail::task_result<T>, detail::task_node {
+#else
     struct promise_type : detail::task_result<T> {
         detail::ready_node node;
+#endif
         detail::continuation destination;
         std::exception_ptr error;
 
@@ -144,13 +178,23 @@ public:
             detail::free_frame(ptr, size);
         }
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+        [[gnu::always_inline]]
+#endif
         task get_return_object() noexcept {
             auto handle = handle_type::from_promise(*this);
             node.handle = handle;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+            record_callers(__builtin_frame_address(0));
+#endif
             return task{handle};
         }
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+        detail::initial_awaiter initial_suspend() const noexcept { return {}; }
+#else
         std::suspend_always initial_suspend() const noexcept { return {}; }
+#endif
         detail::final_awaiter final_suspend() const noexcept { return {}; }
         void unhandled_exception() noexcept { detail::capture_exception(error); }
 
@@ -202,9 +246,22 @@ public:
             detail::throw_consumed_task();
         }
         handle_.promise().destination = parent;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        if (auto* stack = detail::dispatcher.stack) [[likely]] {
+            auto& node = handle_.promise().node;
+            node.parent = stack->current;
+            detail::dispatcher.set_current(&node);
+        }
+#endif
         return handle_;
     }
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+    [[gnu::always_inline]]
+#endif
     T await_resume() const {
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+        detail::dispatcher.mark_resumed();
+#endif
         auto& promise = handle_.promise();
         if (promise.error) {
             std::rethrow_exception(promise.error);
@@ -243,10 +300,18 @@ public:
         }
         auto& child = child_.handle_.promise();
         child.destination = &parent.promise().node;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        child.node.parent = &parent.promise().node;
+#endif
         return dispatcher.schedule(child.node);
     }
 
-    T await_resume() const { return child_.await_resume(); }
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+    [[gnu::always_inline]]
+#endif
+    T await_resume() const {
+        return child_.await_resume();
+    }
 };
 } // namespace detail
 

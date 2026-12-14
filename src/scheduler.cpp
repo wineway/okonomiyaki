@@ -51,6 +51,9 @@ struct worker_data final : worker_context {
         if (storage) {
             storage->clear_frames();
         }
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        dispatcher.close_stack();
+#endif
         dispatcher = {};
         if (storage) {
             storage->detach();
@@ -87,6 +90,9 @@ struct worker_data final : worker_context {
 
     static void dispatch(ready_node* node) noexcept {
         if (node->handle) [[likely]] {
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+            dispatcher.set_current(node);
+#endif
             node->handle.resume();
         } else {
             auto* entry = static_cast<queued_entry*>(node);
@@ -441,6 +447,9 @@ void scheduler::run(std::size_t id, std::latch& started) {
             }
         }
         detail::dispatcher = {&local, options_.frames_per_size ? local.storage : nullptr};
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        detail::dispatcher.open_stack();
+#endif
         local.init_pollers(options_.make_pollers);
     } catch (...) {
         source.startup_error = std::current_exception();

@@ -1,5 +1,15 @@
 #pragma once
 
+// The callers build keeps application task factories and their callers
+// separate. Let GCC inline the runtime's own helpers as usual, then restore
+// the caller's compilation options before any application definitions.
+#if defined(OKONOMIYAKI_ENABLE_COROUTINE_CALLERS) && defined(__GNUC__) && !defined(__clang__) &&   \
+    defined(__OPTIMIZE__)
+#pragma GCC push_options
+#pragma GCC optimize("inline")
+#define OKONOMIYAKI_RESTORE_CALLER_OPTIONS
+#endif
+
 #include <okonomiyaki/memory/shard_resource.hpp>
 #include <okonomiyaki/runtime/poller.hpp>
 #include <okonomiyaki/runtime/task.hpp>
@@ -282,6 +292,9 @@ private:
             detail::throw_consumed_task();
         }
         work.handle_.promise().destination = &owner;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        detail::dispatcher.set_current(&work.handle_.promise().node);
+#endif
         std::exchange(work.handle_, {}).resume();
     }
 
@@ -405,3 +418,8 @@ private:
 };
 
 } // namespace okonomiyaki::runtime
+
+#ifdef OKONOMIYAKI_RESTORE_CALLER_OPTIONS
+#pragma GCC pop_options
+#undef OKONOMIYAKI_RESTORE_CALLER_OPTIONS
+#endif

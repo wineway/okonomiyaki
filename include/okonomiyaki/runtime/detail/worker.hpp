@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+#include <okonomiyaki/runtime/detail/coroutine_stack.h>
+#endif
+
 #include <atomic>
 #include <coroutine>
 #include <cstddef>
@@ -14,6 +18,10 @@ namespace detail {
 // One queue link per frame. A suspended coroutine can only be ready once.
 struct ready_node {
     std::coroutine_handle<> handle{};
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+    // All tasks start as roots, including frames reused from the cache.
+    ready_node* parent = nullptr;
+#endif
     // Only the external inbox has concurrent link writers. Reuse the same
     // word so local scheduling keeps plain pointer operations and frame size.
     union {
@@ -26,6 +34,16 @@ struct ready_node {
     // member before handing a node to another thread.
     constexpr ready_node() noexcept : inactive{} {}
 };
+
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+// Only tasks need a creation trace. Inbox nodes retain the regular layout.
+struct task_node {
+    ready_node node;
+    coroutine_callers callers{};
+
+    void record_callers(void* factory_frame) noexcept;
+};
+#endif
 
 template <class Node>
 struct intrusive_queue {
@@ -81,6 +99,38 @@ struct dispatch_state {
     std::size_t remaining = 0;
     std::size_t suspended = 0;
 
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+    coroutine_stack_page* stack = nullptr;
+
+    void open_stack();
+    void close_stack() noexcept;
+
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+    void* actor_frame = nullptr;
+    unsigned long next_identity = 0;
+
+    // An await_resume can also be used to collect a child's result inside
+    // when_all. Only the first resumption since set_current sets the boundary.
+    [[gnu::always_inline]] void mark_resumed() noexcept {
+        if (!actor_frame && stack && stack->current) {
+            actor_frame = __builtin_frame_address(0);
+        }
+    }
+#endif
+
+    // The reader interrupts this very thread. Publish initialized links before
+    // the aligned store, and retire the old top before its frame can be freed.
+    void set_current(ready_node* node) noexcept {
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
+        actor_frame = nullptr;
+#endif
+        auto* page = stack;
+        std::atomic_signal_fence(std::memory_order_release);
+        page->current = node;
+        std::atomic_signal_fence(std::memory_order_acquire);
+    }
+#endif
+
     // The local FIFO stops at tail, so a new tail needs no null link.
     // Transport batches still use push() to terminate the list.
     void enqueue(ready_node& node) noexcept { ready.append({&node, &node}); }
@@ -103,7 +153,13 @@ struct dispatch_state {
 
     // Queued children and returning parents follow the same FIFO and quota.
     std::coroutine_handle<> schedule(ready_node& node) noexcept {
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        const bool queued = defer(node);
+        set_current(queued ? nullptr : &node);
+        return queued ? std::noop_coroutine() : node.handle;
+#else
         return defer(node) ? std::noop_coroutine() : node.handle;
+#endif
     }
 };
 

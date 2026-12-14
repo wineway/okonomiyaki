@@ -1,6 +1,7 @@
 # C++ 协程调度器与跨分片批处理
 
-本页记录跨分片批处理阶段的数据。后续测试见[批量等待 when_all](when_all.md)、
+本页记录跨分片批处理阶段的数据。后续测试见[协程与普通函数交替调用的栈采样及开销](coroutine_stack.md)、
+[批量等待 when_all](when_all.md)、
 [跨分片回包、轮询间隔与稀疏通信](transport.md)和[调度与分配实测](runtime-hot.md)。
 早期记录包括[分片内调度三阶段实测](local.md)、[普通函数调用基准](calls.md)和[分片预分配内存](memory.md)。
 

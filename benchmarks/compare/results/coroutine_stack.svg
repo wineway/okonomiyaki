@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1030" height="492" viewBox="0 0 1030 492" role="img" aria-labelledby="title desc">
+<title id="title">每轮记录和采样带来的耗时变化</title>
+<desc id="desc">每项负载比较 36 轮。左侧是仅记录相对关闭的耗时变化，右侧是 99 Hz 采样相对仅记录的变化。蓝色为每阶段启动新进程，橙色为两个开启阶段使用同一组工作线程。点表示中位数，线段连接第 25 和 75 百分位。</desc>
+<rect width="1030" height="492" fill="#f8fbfd"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#22374e">
+<text x="25" y="34" text-anchor="start" font-size="21" fill="#22374e" font-weight="700">Time per operation</text>
+<circle cx="485.0" cy="29" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="497" y="34" text-anchor="start" font-size="15" fill="#1a62b3" font-weight="700">Fresh processes</text>
+<circle cx="710.0" cy="29" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="722" y="34" text-anchor="start" font-size="15" fill="#ab4c14" font-weight="700">Same recording workers</text>
+<text x="25" y="60" text-anchor="start" font-size="14" fill="#47627e" font-weight="400">Paired changes across 36 rounds. Dots show medians. Lines span the middle 50% of rounds.</text>
+<rect x="15" y="113" width="1000" height="46" fill="#eef3f8"/>
+<text x="25" y="141" text-anchor="start" font-size="15" fill="#22374e" font-weight="700">yield_1</text>
+<text x="25" y="189" text-anchor="start" font-size="15" fill="#22374e" font-weight="700">yield_64</text>
+<rect x="15" y="209" width="1000" height="46" fill="#eef3f8"/>
+<text x="25" y="237" text-anchor="start" font-size="15" fill="#22374e" font-weight="700">nested</text>
+<text x="25" y="285" text-anchor="start" font-size="15" fill="#22374e" font-weight="700">queued</text>
+<rect x="15" y="305" width="1000" height="46" fill="#eef3f8"/>
+<text x="25" y="333" text-anchor="start" font-size="15" fill="#22374e" font-weight="700">when_all</text>
+<text x="25" y="381" text-anchor="start" font-size="15" fill="#22374e" font-weight="700">submit</text>
+<rect x="15" y="401" width="1000" height="46" fill="#eef3f8"/>
+<text x="25" y="429" text-anchor="start" font-size="15" fill="#22374e" font-weight="700">remote</text>
+<text x="308.5" y="94" text-anchor="middle" font-size="16" fill="#22374e" font-weight="700">Recording vs. off</text>
+<path d="M148.0 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="148.0" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">-10%</text>
+<path d="M228.2 108V448" stroke="#849ab0" stroke-width="1.6"/>
+<text x="228.25" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">0%</text>
+<path d="M308.5 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="308.5" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">+10%</text>
+<path d="M388.8 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="388.75" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">+20%</text>
+<path d="M469.0 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="469.0" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">+30%</text>
+<path d="M188.5 127H214.0" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="202.1" cy="127" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="549" y="132" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">-3.26%</text>
+<path d="M180.9 145H205.2" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="194.5" cy="145" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="549" y="150" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">-4.21%</text>
+<path d="M412.3 175H424.6" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="417.9" cy="175" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="549" y="180" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">+23.63%</text>
+<path d="M412.8 193H423.7" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="415.7" cy="193" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="549" y="198" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">+23.36%</text>
+<path d="M331.4 223H340.9" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="338.1" cy="223" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="549" y="228" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">+13.69%</text>
+<path d="M333.5 241H340.7" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="336.0" cy="241" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="549" y="246" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">+13.42%</text>
+<path d="M219.2 271H226.1" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="222.5" cy="271" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="549" y="276" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">-0.72%</text>
+<path d="M219.3 289H225.7" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="222.3" cy="289" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="549" y="294" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">-0.74%</text>
+<path d="M193.7 319H204.1" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="197.6" cy="319" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="549" y="324" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">-3.82%</text>
+<path d="M194.5 337H203.7" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="199.7" cy="337" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="549" y="342" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">-3.55%</text>
+<path d="M249.2 367H274.0" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="265.6" cy="367" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="549" y="372" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">+4.66%</text>
+<path d="M247.5 385H264.9" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="255.7" cy="385" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="549" y="390" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">+3.42%</text>
+<path d="M225.3 415H252.6" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="240.0" cy="415" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="549" y="420" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">+1.46%</text>
+<path d="M212.5 433H265.7" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="236.5" cy="433" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="549" y="438" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">+1.03%</text>
+<text x="763.5" y="94" text-anchor="middle" font-size="16" fill="#22374e" font-weight="700">99 Hz vs. recording</text>
+<path d="M603.0 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="603.0" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">-6%</text>
+<path d="M683.2 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="683.25" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">-3%</text>
+<path d="M763.5 108V448" stroke="#849ab0" stroke-width="1.6"/>
+<text x="763.5" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">0%</text>
+<path d="M843.8 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="843.75" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">+3%</text>
+<path d="M924.0 108V448" stroke="#d1dce7" stroke-width="1"/>
+<text x="924.0" y="472" text-anchor="middle" font-size="13" fill="#47627e" font-weight="400">+6%</text>
+<path d="M727.3 127H785.4" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="761.0" cy="127" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="132" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">-0.09%</text>
+<path d="M744.0 145H796.9" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="770.0" cy="145" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="150" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">+0.24%</text>
+<path d="M749.6 175H786.7" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="772.3" cy="175" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="180" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">+0.33%</text>
+<path d="M745.4 193H770.6" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="756.0" cy="193" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="198" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">-0.28%</text>
+<path d="M749.3 223H778.5" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="765.4" cy="223" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="228" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">+0.07%</text>
+<path d="M746.8 241H783.5" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="764.8" cy="241" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="246" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">+0.05%</text>
+<path d="M760.0 271H776.2" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="767.4" cy="271" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="276" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">+0.15%</text>
+<path d="M752.9 289H772.5" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="763.4" cy="289" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="294" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">0.00%</text>
+<path d="M751.0 319H775.7" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="762.2" cy="319" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="324" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">-0.05%</text>
+<path d="M738.5 337H772.3" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="762.4" cy="337" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="342" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">-0.04%</text>
+<path d="M731.4 367H797.9" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="758.2" cy="367" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="372" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">-0.20%</text>
+<path d="M737.8 385H800.1" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="767.8" cy="385" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="390" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">+0.16%</text>
+<path d="M713.4 415H829.6" stroke="#1a62b3" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="742.3" cy="415" r="5" fill="#1a62b3" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="420" text-anchor="end" font-size="13" fill="#1a62b3" font-weight="700">-0.79%</text>
+<path d="M689.8 433H817.2" stroke="#ab4c14" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="742.1" cy="433" r="5" fill="#ab4c14" stroke="#fff" stroke-width="1"/>
+<text x="1004" y="438" text-anchor="end" font-size="13" fill="#ab4c14" font-weight="700">-0.80%</text>
+</g>
+</svg>

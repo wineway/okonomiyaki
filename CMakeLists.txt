@@ -10,6 +10,20 @@ option(OKONOMIYAKI_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 option(OKONOMIYAKI_BUILD_MERCURY_EXAMPLE "Build the Mercury loopback RPC example" OFF)
 option(OKONOMIYAKI_BUILD_SPDK_EXAMPLE "Build the SPDK thread message example" OFF)
 option(OKONOMIYAKI_BUILD_BENCHMARKS "Build microbenchmarks" OFF)
+option(OKONOMIYAKI_ENABLE_COROUTINE_STACK "Record running coroutine stacks on workers" OFF)
+option(OKONOMIYAKI_ENABLE_COROUTINE_CALLERS "Save native callers between coroutine frames" OFF)
+option(OKONOMIYAKI_BUILD_COROUTINE_PROFILER "Build the standalone eBPF coroutine profiler" OFF)
+
+if(OKONOMIYAKI_ENABLE_COROUTINE_CALLERS)
+    set(OKONOMIYAKI_ENABLE_COROUTINE_STACK ON)
+endif()
+
+if(OKONOMIYAKI_ENABLE_COROUTINE_STACK OR OKONOMIYAKI_BUILD_COROUTINE_PROFILER)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+       NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "Coroutine profiling requires Linux x86-64")
+    endif()
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -43,6 +57,26 @@ target_compile_options(okonomiyaki PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
+
+if(OKONOMIYAKI_ENABLE_COROUTINE_STACK)
+    target_compile_definitions(okonomiyaki PUBLIC OKONOMIYAKI_ENABLE_COROUTINE_STACK=1)
+    target_sources(okonomiyaki
+        PRIVATE src/coroutine_stack.cpp
+        PUBLIC FILE_SET HEADERS FILES include/okonomiyaki/runtime/detail/coroutine_stack.h)
+endif()
+
+if(OKONOMIYAKI_ENABLE_COROUTINE_CALLERS)
+    # Keep the coroutine factory distinct from the ordinary functions calling
+    # it. Symmetric transfers still need sibling-call optimization on GCC.
+    target_compile_definitions(okonomiyaki PUBLIC OKONOMIYAKI_ENABLE_COROUTINE_CALLERS=1)
+    target_compile_options(okonomiyaki INTERFACE
+        $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-fno-inline;-fno-omit-frame-pointer>
+        $<$<COMPILE_LANG_AND_ID:CXX,Clang>:-fno-optimize-sibling-calls>)
+endif()
+
+if(OKONOMIYAKI_BUILD_COROUTINE_PROFILER)
+    add_subdirectory(tools/coro_profiler)
+endif()
 
 if(OKONOMIYAKI_BUILD_EXAMPLES)
     add_executable(okonomiyaki_example examples/shards.cpp)
@@ -90,6 +124,9 @@ if(OKONOMIYAKI_BUILD_BENCHMARKS)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(okonomiyaki_external benchmarks/external.cpp)
         target_link_libraries(okonomiyaki_external PRIVATE okonomiyaki::okonomiyaki)
+        # The comparison driver waits for an external sampler before timing.
+        add_executable(okonomiyaki_coro_bench EXCLUDE_FROM_ALL benchmarks/coroutine_stack.cpp)
+        target_link_libraries(okonomiyaki_coro_bench PRIVATE okonomiyaki::okonomiyaki)
     endif()
 endif()
 
@@ -109,6 +146,9 @@ if(PROJECT_IS_TOP_LEVEL)
         "${CMAKE_CURRENT_BINARY_DIR}/okonomiyakiConfigVersion.cmake"
         COMPATIBILITY SameMinorVersion)
     install(TARGETS okonomiyaki EXPORT okonomiyakiTargets FILE_SET HEADERS)
+    if(OKONOMIYAKI_BUILD_COROUTINE_PROFILER)
+        install(TARGETS okonomiyaki_coro_profiler RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    endif()
     install(EXPORT okonomiyakiTargets NAMESPACE okonomiyaki:: DESTINATION "${package_dir}")
     install(FILES
         "${CMAKE_CURRENT_BINARY_DIR}/okonomiyakiConfig.cmake"
