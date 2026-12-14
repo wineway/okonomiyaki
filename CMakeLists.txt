@@ -10,6 +10,7 @@ option(OKONOMIYAKI_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 option(OKONOMIYAKI_BUILD_MERCURY_EXAMPLE "Build the Mercury loopback RPC example" OFF)
 option(OKONOMIYAKI_BUILD_SPDK_EXAMPLE "Build the SPDK thread message example" OFF)
 option(OKONOMIYAKI_BUILD_BENCHMARKS "Build microbenchmarks" OFF)
+option(OKONOMIYAKI_ENABLE_SCHEDULER_PREFETCH "Prefetch the next ready node and remote message" OFF)
 option(OKONOMIYAKI_ENABLE_COROUTINE_STACK "Record running coroutine stacks on workers" OFF)
 option(OKONOMIYAKI_ENABLE_COROUTINE_CALLERS "Save native callers between coroutine frames" OFF)
 option(OKONOMIYAKI_BUILD_COROUTINE_PROFILER "Build the standalone eBPF coroutine profiler" OFF)
@@ -57,6 +58,16 @@ target_compile_options(okonomiyaki PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
+
+if(OKONOMIYAKI_ENABLE_SCHEDULER_PREFETCH)
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles("int main() { int x = 0; __builtin_prefetch(&x); }"
+        OKONOMIYAKI_HAS_BUILTIN_PREFETCH)
+    if(NOT OKONOMIYAKI_HAS_BUILTIN_PREFETCH)
+        message(FATAL_ERROR "Scheduler prefetch requires __builtin_prefetch")
+    endif()
+    target_compile_definitions(okonomiyaki PRIVATE OKONOMIYAKI_ENABLE_SCHEDULER_PREFETCH=1)
+endif()
 
 if(OKONOMIYAKI_ENABLE_COROUTINE_STACK)
     target_compile_definitions(okonomiyaki PUBLIC OKONOMIYAKI_ENABLE_COROUTINE_STACK=1)
@@ -111,6 +122,8 @@ if(OKONOMIYAKI_BUILD_BENCHMARKS)
     target_link_libraries(okonomiyaki_calls PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_local benchmarks/local.cpp)
     target_link_libraries(okonomiyaki_local PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_ready benchmarks/ready.cpp)
+    target_link_libraries(okonomiyaki_ready PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_when_all benchmarks/when_all.cpp)
     target_link_libraries(okonomiyaki_when_all PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_paths benchmarks/paths.cpp)

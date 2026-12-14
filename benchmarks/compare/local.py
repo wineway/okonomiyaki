@@ -43,7 +43,7 @@ def measure(binary, cpu):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path,
-                        help="okonomiyaki_local, okonomiyaki_when_all, "
+                        help="okonomiyaki_local, okonomiyaki_ready, okonomiyaki_when_all, "
                              "okonomiyaki_calls or okonomiyaki_memory")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--architecture", type=Path)

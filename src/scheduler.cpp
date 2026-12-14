@@ -88,6 +88,16 @@ struct worker_data final : worker_context {
 
     bool has_returns() const noexcept { return storage->has_backlog(); }
 
+    static void process_message(message_queue& messages) noexcept {
+        auto* item = messages.pop();
+#ifdef OKONOMIYAKI_ENABLE_SCHEDULER_PREFETCH
+        if (messages.head) {
+            __builtin_prefetch(messages.head);
+        }
+#endif
+        item->process(item);
+    }
+
     static void dispatch(ready_node* node) noexcept {
         if (node->handle) [[likely]] {
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
@@ -527,13 +537,11 @@ void scheduler::run_loop(detail::worker_data& local) noexcept {
         // Bound each lane independently: a busy sender cannot starve replies,
         // ordinary continuations or the next poll of the external inbox.
         for (replies = 0; replies < quota && !local.responses.empty(); ++replies) {
-            auto* reply = local.responses.pop();
-            reply->process(reply);
+            detail::worker_data::process_message(local.responses);
             --local.outstanding;
         }
         for (std::size_t i = 0; i < quota && !local.requests.empty(); ++i) {
-            auto* request = local.requests.pop();
-            request->process(request);
+            detail::worker_data::process_message(local.requests);
         }
         // Finish a full pass even if the first source was busy. Promise
         // completions join the FIFO before this round's ready budget starts.
@@ -557,6 +565,9 @@ void scheduler::run_loop(detail::worker_data& local) noexcept {
                     // Running code can only append. The next peer stays first,
                     // so keep its address and the budget across the call.
                     auto* next = node->next;
+#ifdef OKONOMIYAKI_ENABLE_SCHEDULER_PREFETCH
+                    __builtin_prefetch(next);
+#endif
                     queue.ready.head = next;
                     detail::worker_data::dispatch(node);
                     node = next;

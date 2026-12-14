@@ -725,6 +725,11 @@ python3 benchmarks/compare/local.py build/release/okonomiyaki_calls --cpu 2 --ro
 python3 benchmarks/compare/local.py build/release/okonomiyaki_local --cpu 2 --rounds 15 --output build/local.csv
 ```
 
+`okonomiyaki_ready [cpu]` 测量按帧分配顺序和打乱顺序入队时每次让出的平均耗时。
+配置时加 `-DOKONOMIYAKI_ENABLE_SCHEDULER_PREFETCH=ON` 可在执行当前任务前预取就绪队列、
+跨分片请求和回包队列的下一节点。默认关闭。大规模乱序轮转受益，小队列可能变慢，
+详见[调度链表预取实测与复现命令](benchmarks/compare/prefetch.md)。
+
 [批量等待基准](benchmarks/when_all.cpp) 对比同分片的三种方式。`loop` 先提交整组再逐项等待，
 `futures` 对同一批提交使用 `when_all`，`tasks` 直接聚合本地任务。每项耗时包含任务创建、
 调度和取回结果。窗口为 2 或 64，带 `yield` 的每个子任务会让出一次。
