@@ -68,8 +68,8 @@ struct result_state {
     };
 
     // A single consumer can either suspend or convert its Future, never both.
-    // A local submission pre-fills home. Only the consumer can change it
-    // before publishing a subscription for a different shard.
+    // Jobs completed on the submitting worker pre-fill home. Only the
+    // consumer can change it before subscribing on a different shard.
     worker_context* home;
     union {
         ready_node* continuation = nullptr;
@@ -161,19 +161,21 @@ struct result_state {
         detail::throw_future_error(std::future_errc::broken_promise);
     }
 
-    std::coroutine_handle<> finish_job() noexcept {
+    // Transfer the result and return any same-worker waiter to the caller.
+    // After the handoff this state may already have been destroyed.
+    ready_node* publish_job() noexcept {
         auto mode = status.load(std::memory_order_acquire);
         if (mode == phase::local_waiter) [[likely]] {
             // Both owners are on this worker. The suspended consumer takes
-            // sole ownership and may run next only when nobody is ahead of it.
+            // sole ownership. The caller decides when it can run.
             // Only nonlocal waits leave a suspension count for await_resume.
             auto* node = std::exchange(continuation, nullptr);
             status.store(phase::delivered, std::memory_order_release);
-            return dispatcher.schedule(*node);
+            return node;
         }
         if (mode == phase::queued &&
             status.compare_exchange_strong(mode, phase::delivered, std::memory_order_acq_rel)) {
-            return std::noop_coroutine(); // No further access after handing off.
+            return nullptr;
         }
         if (mode == phase::abandoned) {
             dispose(this);
@@ -181,6 +183,13 @@ struct result_state {
             // A waiter registered before the CAS, possibly on another shard.
             publish();
             release_counted();
+        }
+        return nullptr;
+    }
+
+    std::coroutine_handle<> finish_job() noexcept {
+        if (auto* node = publish_job()) {
+            return dispatcher.schedule(*node);
         }
         return std::noop_coroutine();
     }
@@ -323,7 +332,26 @@ public:
 
     template <class Rep, class Period>
     std::future_status wait_for(std::chrono::duration<Rep, Period> timeout) const {
-        return wait_until(std::chrono::steady_clock::now() + timeout);
+        using clock = std::chrono::steady_clock;
+        const auto now = clock::now();
+        if (!(timeout > timeout.zero())) {
+            return wait_until(now);
+        }
+        // Conversion from a coarser clock can overflow even before addition.
+        // Round a positive sub-tick wait up and saturate the absolute deadline.
+        constexpr auto last = clock::time_point::max();
+        clock::duration delay;
+        if constexpr (std::is_same_v<decltype(timeout), clock::duration>) {
+            delay = timeout;
+        } else {
+            using ticks = std::chrono::duration<long double, clock::period>;
+            const ticks requested{timeout};
+            if (requested >= ticks{clock::duration::max()}) {
+                return wait_until(last);
+            }
+            delay = std::chrono::ceil<clock::duration>(requested);
+        }
+        return wait_until(now >= last - delay ? last : now + delay);
     }
 
     T get() {

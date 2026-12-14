@@ -1,10 +1,11 @@
 #include <okonomiyaki/runtime/scheduler.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iomanip>
 #include <iostream>
-#include <vector>
+#include <utility>
 
 namespace rt = okonomiyaki::runtime;
 using bench_clock = std::chrono::steady_clock;
@@ -44,17 +45,29 @@ rt::task<double> local_yield() {
     co_return ns_per_op(start, rounds);
 }
 
-double submissions(rt::scheduler& scheduler) {
-    constexpr std::size_t count = 50'000;
-    std::vector<rt::future<void>> results;
-    results.reserve(count);
+double submissions(rt::scheduler& scheduler, bool batch) {
+    constexpr std::size_t count = 65'536;
+    constexpr std::size_t window = 512;
+    constexpr std::size_t chunk = 16;
+    std::array<rt::future<void>, window> results;
     const auto start = bench_clock::now();
-    for (std::size_t i = 0; i < count; ++i) {
-        results.push_back(
-            scheduler.submit(i % scheduler.shard_count(), []() -> rt::task<void> { co_return; }));
-    }
-    for (auto& result : results) {
-        result.get();
+    for (std::size_t base = 0; base < count; base += window) {
+        // Both paths use the same routing order and bound on in-flight work.
+        for (std::size_t i = 0; i < window; i += chunk) {
+            const auto target = (i / chunk) % scheduler.shard_count();
+            if (batch) {
+                auto part = scheduler.submit_external_batch(
+                    target, chunk, [](std::size_t) -> rt::task<> { co_return; });
+                std::move(part.begin(), part.end(), results.begin() + i);
+            } else {
+                for (std::size_t j = 0; j < chunk; ++j) {
+                    results[i + j] = scheduler.submit(target, []() -> rt::task<> { co_return; });
+                }
+            }
+        }
+        for (auto& result : results) {
+            result.get();
+        }
     }
     return ns_per_op(start, count);
 }
@@ -70,6 +83,8 @@ int main() {
     std::cout << "64 B allocate + deallocate (pool): " << pooled.get() << " ns/op\n";
     std::cout << "64 B allocate + deallocate (new/delete): " << upstream.get() << " ns/op\n";
     std::cout << "local yield + resume: " << scheduler.submit(0, local_yield).get() << " ns/op\n";
-    std::cout << "batched submit + get (1 producer, 2 shards): " << submissions(scheduler)
+    std::cout << "submit + get (1 producer, 2 shards): " << submissions(scheduler, false)
               << " ns/op\n";
+    std::cout << "submit_external_batch(16) + get (1 producer, 2 shards): "
+              << submissions(scheduler, true) << " ns/op\n";
 }

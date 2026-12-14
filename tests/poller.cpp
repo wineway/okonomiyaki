@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <string_view>
 #include <thread>
@@ -212,6 +213,93 @@ void check_remote(bool during_shutdown) {
     CHECK(finished && destroyed && early == 1 && late == 8);
 }
 
+// Coalesce every notification behind a gate. After one slot the receiver
+// has to reverse the spill over multiple polls without another signal.
+// Senders 1 and (bits - 2) share a bit. The group for (bits - 3) starts
+// at the receiver itself, which must be skipped without losing its peer.
+void check_backlog(bool shutdown) {
+    constexpr std::size_t bits = std::numeric_limits<unsigned>::digits;
+    constexpr std::size_t count = 2049;
+    const std::vector<std::size_t> senders =
+        shutdown ? std::vector<std::size_t>{1}
+                 : std::vector<std::size_t>{1, bits - 4, bits - 3, bits - 2};
+    std::vector<std::size_t> seen(senders.size());
+    std::latch entered{1}, release{1}, stopping{1};
+    std::latch finished(static_cast<std::ptrdiff_t>(senders.size()));
+    bool armed = false, checked = false;
+    rt::scheduler_options options;
+    options.ring_capacity = options.batch_size = 1;
+    options.memory_per_shard = 1024 * 1024;
+    options.spin_limit = 0;
+    options.make_pollers = [&](std::size_t id) {
+        pollers list;
+        if (id == 0) {
+            list.emplace_back([&](poll_phase phase) noexcept {
+                if (armed && !checked) {
+                    CHECK((phase == poll_phase::draining) == shutdown);
+                    CHECK(rt::this_shard::transport().remote_deferrals == 1);
+                    for (auto n : seen) {
+                        CHECK(n == 1);
+                    }
+                    checked = true;
+                }
+                return phase == poll_phase::draining ? poll_result::drained : poll_result::idle;
+            });
+        } else if (shutdown && id == 1) {
+            list.emplace_back([&](poll_phase phase) noexcept {
+                if (phase == poll_phase::draining) {
+                    stopping.count_down();
+                    return poll_result::drained;
+                }
+                return poll_result::idle;
+            });
+        }
+        return list;
+    };
+    rt::scheduler scheduler{shutdown ? 2 : bits, options};
+    auto gate = scheduler.submit(0, [&]() -> rt::task<> {
+        entered.count_down();
+        release.wait();
+        armed = true;
+        co_return;
+    });
+    entered.wait();
+    for (std::size_t i = 0; i < senders.size(); ++i) {
+        scheduler
+            .submit(senders[i],
+                    [&, i]() -> rt::task<> {
+                        for (std::size_t n = 0; n < count; ++n) {
+                            scheduler.submit(0, [&, i, n]() -> rt::task<> {
+                                CHECK(seen[i]++ == n);
+                                if (seen[i] == count) {
+                                    finished.count_down();
+                                }
+                                co_return;
+                            });
+                        }
+                        co_return;
+                    })
+            .get();
+    }
+    if (shutdown) {
+        // Shutdown signals shard 0 before shard 1. The first draining pass
+        // retires the poller while the receiver owns an incomplete snapshot.
+        std::jthread closer([&] { scheduler.shutdown(); });
+        stopping.wait();
+        release.count_down();
+    } else {
+        release.count_down();
+        finished.wait();
+        auto deferrals = scheduler.submit(0, []() -> rt::task<std::size_t> {
+            co_return rt::this_shard::transport().remote_deferrals;
+        });
+        CHECK(deferrals.get() == 3); // Four slices, with no extra empty poll.
+        scheduler.shutdown();
+    }
+    gate.get();
+    CHECK(checked && finished.try_wait());
+}
+
 // Only the first poller submits a request. During shutdown the second
 // poller fails its I/O and drains before the remote task can send its
 // reply. Both workers must keep running until the first receives it.
@@ -284,5 +372,7 @@ int main() {
     check_fairness();
     check_remote(false);
     check_remote(true);
+    check_backlog(false);
+    check_backlog(true);
     check_drain_dependency();
 }

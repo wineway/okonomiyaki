@@ -74,15 +74,14 @@ struct message {
 
 template <class Factory, class T>
 struct remote_job final : message, root_completion {
-    // Reuse the request storage for the response. Only the originating
-    // shard touches the promise, even if the future has already escaped.
+    // Only the origin publishes the result. Its outstanding counter keeps
+    // that worker alive until the reply arrives, even for a dropped Future.
     using value = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
     std::variant<Factory, value, std::exception_ptr> payload;
-    promise<T> completion;
+    result_state<T>* completion;
 
-    remote_job(decltype(process) start, Factory&& fn, promise<T> result)
-        : message{start}, payload(std::in_place_index<0>, std::move(fn)),
-          completion(std::move(result)) {}
+    remote_job(decltype(process) start, Factory&& fn, result_state<T>* result)
+        : message{start}, payload(std::in_place_index<0>, std::move(fn)), completion(result) {}
 };
 
 std::pmr::memory_resource* job_resource() noexcept;
@@ -127,6 +126,8 @@ struct transport_stats {
     std::size_t inbox_deferrals = 0;
     std::size_t future_reclaimed = 0;
     std::size_t frames_reclaimed = 0;
+    // Polling rounds that need another pass over partially collected links.
+    std::size_t remote_deferrals = 0;
 };
 
 struct frame_pool_stats {
@@ -169,11 +170,13 @@ public:
         const bool own = worker && worker->owner == this;
         if (own && worker->id != shard_id && options_.ring_capacity) {
             using job = detail::remote_job<Factory, result_type>;
-            promise<result_type> completion;
-            auto result = completion.get_future();
+            auto completion = detail::make_state<detail::result_state<result_type>>(
+                detail::phase::queued, worker);
+            future<result_type> result{*completion};
             auto* request =
                 std::pmr::polymorphic_allocator<>{detail::job_resource()}.new_object<job>(
-                    &start_remote<Factory, result_type>, std::move(factory), std::move(completion));
+                    &start_remote<Factory, result_type>, std::move(factory), completion.get());
+            completion.release(); // The reply now owns the producer reference.
             send(shard_id, *request, false);
             return result;
         }
@@ -323,14 +326,19 @@ private:
         auto* job = static_cast<detail::remote_job<Factory, T>*>(item);
         try {
             if (job->payload.index() == 2) {
-                job->completion.set_exception(std::move(std::get<2>(job->payload)));
+                job->completion->store_error(std::move(std::get<2>(job->payload)));
             } else if constexpr (std::is_void_v<T>) {
-                job->completion.set_value();
+                job->completion->store_value();
             } else {
-                job->completion.set_value(std::move(std::get<1>(job->payload)));
+                job->completion->store_value(std::move(std::get<1>(job->payload)));
             }
         } catch (...) {
-            job->completion.set_exception(std::current_exception());
+            job->completion->store_error(std::current_exception());
+        }
+        // Responses run before the local ready quota starts. Local waiters
+        // rejoin the FIFO. Escaped consumers still register via the shared state.
+        if (auto* waiter = job->completion->publish_job()) {
+            detail::dispatcher.enqueue(*waiter);
         }
         std::pmr::polymorphic_allocator<>{detail::job_resource()}.delete_object(job);
     }

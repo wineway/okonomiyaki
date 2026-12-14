@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <latch>
 #include <thread>
 #include <vector>
@@ -116,6 +117,39 @@ void check_partial_and_errors() {
     CHECK(sent.requests == 2 && sent.request_batches == 2 && sent.signals == 2);
 }
 
+// Fail both before the request can be published and while moving the
+// returned value into the separate Future state at the origin.
+void check_reply_exceptions() {
+    struct bad_factory {
+        bad_factory() = default;
+        bad_factory(bad_factory&&) { throw std::domain_error("factory move"); }
+        rt::task<> operator()() { co_return; }
+    };
+    struct bad_result {
+        bad_result() = default;
+        bad_result(bad_result&&) {
+            if (rt::this_shard::id() == 0) {
+                throw std::range_error("result move");
+            }
+        }
+    };
+    rt::scheduler scheduler{2};
+    scheduler
+        .submit(0,
+                [&]() -> rt::task<> {
+                    expect_throw<std::domain_error>([&] { scheduler.submit(1, bad_factory{}); });
+                    CHECK(transport().requests == 0);
+                    try {
+                        co_await scheduler.submit(
+                            1, []() -> rt::task<bad_result> { co_return bad_result{}; });
+                        CHECK(false);
+                    } catch (const std::range_error&) {
+                        CHECK(rt::this_shard::id() == 0);
+                    }
+                })
+        .get();
+}
+
 void check_bidirectional_signal() {
     rt::scheduler scheduler{2};
     std::atomic<bool> executed{};
@@ -139,7 +173,7 @@ void check_bidirectional_signal() {
     CHECK(executed);
 }
 
-void check_third_shard_waiter() {
+void check_escaped_waiter(std::size_t target, bool timeout) {
     rt::scheduler scheduler{3};
     rt::promise<int> release;
     auto remote = scheduler
@@ -150,15 +184,19 @@ void check_third_shard_waiter() {
                                   });
                               })
                       .get();
-    auto result = scheduler.submit(2, [value = std::move(remote)]() mutable -> rt::task<int> {
-        int answer = co_await std::move(value);
-        CHECK(rt::this_shard::id() == 2);
-        co_return answer;
-    });
-    scheduler.submit(2, snapshot).get();
+    if (timeout) {
+        CHECK(remote.wait_for(std::chrono::milliseconds{1}) == std::future_status::timeout);
+    }
+    auto result =
+        scheduler.submit(target, [target, value = std::move(remote)]() mutable -> rt::task<int> {
+            int answer = co_await std::move(value);
+            CHECK(rt::this_shard::id() == target);
+            co_return answer;
+        });
+    scheduler.submit(target, snapshot).get();
     release.set_value(42);
     CHECK(result.get() == 42);
-    CHECK(scheduler.submit(0, snapshot).get().remote_resumptions == 1);
+    CHECK(scheduler.submit(0, snapshot).get().remote_resumptions == (target ? 1U : 0U));
 }
 
 void check_shutdown_in_flight() {
@@ -290,8 +328,46 @@ void check_local_isolation() {
     }
 }
 
+// Leave one slot for the second poll, then refill the ring and spill again
+// while the consumer is still reversing the older detached list.
+void check_sliced_fifo() {
+    rt::detail::spsc_channel link;
+    link.initialize(17);
+    rt::detail::message_queue ready;
+    std::vector<rt::detail::message> entries(17 + 1025 + 18);
+    std::size_t sent = 0, received = 0;
+    auto send = [&](std::size_t n) {
+        while (n--) {
+            auto* item = &entries[sent++];
+            link.publish({item, item});
+        }
+    };
+    auto consume = [&] {
+        while (!ready.empty()) {
+            CHECK(received < sent);
+            CHECK(ready.pop() == &entries[received++]);
+        }
+    };
+    send(17 + 1025);
+    CHECK(link.drain<true>(ready));
+    consume();
+    CHECK(received == 16);
+    CHECK(link.drain<true>(ready));
+    consume();
+    CHECK(received == 17);
+    send(18);
+    CHECK(link.drain<true>(ready));
+    CHECK(ready.empty());
+    while (link.drain<true>(ready)) {
+        consume();
+    }
+    consume();
+    CHECK(received == entries.size());
+}
+
 // Alternate ring reuse and spill under a concurrent consumer. Every batch has
 // several different sizes and all links remain owned by exactly one side.
+template <bool Polling>
 void check_spill_races() {
     constexpr std::size_t count = 65536;
     for (std::size_t capacity : {1U, 2U, 7U}) {
@@ -321,34 +397,45 @@ void check_spill_races() {
         rt::detail::message_queue ready;
         std::size_t next = 0;
         while (next < count) {
-            link.drain(ready);
+            link.drain<Polling>(ready);
             if (ready.empty()) {
                 std::this_thread::yield();
                 continue;
             }
             while (!ready.empty()) {
                 auto* item = ready.pop();
+                CHECK(next < count);
                 CHECK(item == &entries[next]);
                 CHECK(item->origin == next++);
             }
             received.store(next);
         }
         producer.join();
-        link.drain(ready);
+        CHECK(!link.drain<Polling>(ready));
         CHECK(ready.empty());
     }
 }
 
 // Register all waiters first, then hold the consumer until a full and a
 // partial batch have accumulated. No remote request or reply is involved.
-void check_resumptions(std::size_t capacity) {
+void check_resumptions(std::size_t capacity, bool polling = false) {
     rt::scheduler_options options;
     options.ring_capacity = capacity;
     options.spin_limit = 0;
     options.batch_size = 8;
+    if (polling) {
+        options.make_pollers = [](std::size_t) {
+            std::vector<rt::poller> list;
+            list.emplace_back([](rt::poll_phase phase) noexcept {
+                return phase == rt::poll_phase::draining ? rt::poll_result::drained
+                                                         : rt::poll_result::idle;
+            });
+            return list;
+        };
+    }
     rt::scheduler scheduler{2, options};
-    constexpr std::size_t count = 257;
-    std::array<rt::promise<std::size_t>, count> sources;
+    const std::size_t count = polling ? 1025 : 257;
+    std::vector<rt::promise<std::size_t>> sources(count);
     std::vector<rt::future<void>> waiters;
     std::size_t next = 0;
     for (auto& source : sources) {
@@ -378,7 +465,7 @@ void check_resumptions(std::size_t capacity) {
     const auto sent = scheduler.submit(1, snapshot).get();
     CHECK(sent.requests == 0 && sent.responses == 0);
     CHECK(sent.remote_resumptions == (capacity ? count : 0));
-    CHECK(sent.resumption_batches == (capacity ? 33 : 0));
+    CHECK(sent.resumption_batches == (capacity ? (count + 7) / 8 : 0));
     CHECK(sent.signals == sent.resumption_batches);
     release.count_down();
     gate.get();
@@ -386,6 +473,7 @@ void check_resumptions(std::size_t capacity) {
         waiter.get();
     }
     CHECK(next == count);
+    CHECK(scheduler.submit(0, snapshot).get().remote_deferrals == (polling ? 2U : 0U));
 }
 
 void check_resumption_during_shutdown() {
@@ -419,9 +507,12 @@ void check_resumption_during_shutdown() {
 int main() {
     check_pool_identity();
     check_local_isolation();
-    check_spill_races();
+    check_sliced_fifo();
+    check_spill_races<false>();
+    check_spill_races<true>();
     check_resumptions(1);
     check_resumptions(0);
+    check_resumptions(1, true);
     check_resumption_during_shutdown();
     expect_throw<std::logic_error>([] { (void)transport(); });
     rt::scheduler_options options;
@@ -430,8 +521,11 @@ int main() {
     check_batches(true);
     check_batches(false);
     check_partial_and_errors();
+    check_reply_exceptions();
     check_bidirectional_signal();
-    check_third_shard_waiter();
+    check_escaped_waiter(2, false);
+    check_escaped_waiter(2, true);
+    check_escaped_waiter(0, true);
     check_shutdown_in_flight();
     check_pool_lifetime();
 }

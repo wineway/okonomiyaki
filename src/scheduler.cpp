@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -30,6 +31,7 @@ struct worker_data final : worker_context {
     message_queue responses;
     ready_node* inbox_head = nullptr;
     bool poll_inbox = false;
+    const unsigned remote_signal;
     std::pmr::memory_resource* job_storage = nullptr;
     transport_stats stats;
     // Other shards have not yet published their storage during startup.
@@ -39,7 +41,8 @@ struct worker_data final : worker_context {
     // shrinks during shutdown, keeping captures alive for accepted tasks.
     std::vector<poller*> draining;
 
-    worker_data(scheduler* runtime, std::size_t index) : worker_context{runtime, index} {}
+    worker_data(scheduler* runtime, std::size_t index, unsigned signal)
+        : worker_context{runtime, index}, remote_signal(signal) {}
 
     ~worker_data() {
         // Backends may use this_shard and the local pools in their destructors.
@@ -164,10 +167,20 @@ struct alignas(64) scheduler::shard {
 
     // Preserve all reasons if producers race. An external-only submission
     // need not scan the incoming links from every other shard.
-    enum signal : unsigned { idle = 0, external = 1, remote = 2, parked = 4, stopping = 8 };
+    enum signal : unsigned { idle = 0, external = 1, parked = 2, stopping = 4 };
+    static constexpr unsigned remote = ~(external | parked | stopping);
+    static constexpr std::size_t first_source_bit = std::countr_zero(remote);
+    static constexpr std::size_t groups = std::popcount(remote);
     alignas(64) std::atomic<unsigned> event{idle};
 
-    bool wake(signal reason = external) noexcept {
+    // A full scan is cheaper for small schedulers. On larger ones each
+    // sender sets a bit in the same release operation as the wakeup.
+    static unsigned signal_for(std::size_t from, std::size_t count) noexcept {
+        constexpr std::size_t grouped_threshold = 28;
+        return count < grouped_threshold ? remote : 1u << (first_source_bit + from % groups);
+    }
+
+    bool wake(unsigned reason = external) noexcept {
         if (event.fetch_or(reason, std::memory_order_release) == parked) {
             event.notify_one();
             return true;
@@ -175,8 +188,17 @@ struct alignas(64) scheduler::shard {
         return false;
     }
 
-    void wait(std::size_t& spins, std::size_t limit) noexcept {
-        for (std::size_t i = 0; i < spins; ++i) {
+    void wait(std::size_t& spins, std::size_t limit, bool reply_burst) noexcept {
+        std::size_t i = 0;
+        if (reply_burst && event.load(std::memory_order_relaxed) == idle) [[unlikely]] {
+            // Let the sender publish more replies before pulling its event
+            // line back to this CPU. Charge the pause to the usual spin limit.
+            const auto initial = std::min<std::size_t>(32, spins);
+            for (; i < initial; ++i) {
+                detail::relax_cpu();
+            }
+        }
+        for (; i < spins; ++i) {
             if (event.load(std::memory_order_relaxed) != idle) {
                 spins += std::min(spins, limit - spins);
                 return;
@@ -190,23 +212,36 @@ struct alignas(64) scheduler::shard {
         }
     }
 
-    void collect(detail::worker_data& local, std::size_t count, unsigned reasons) {
+    template <bool Polling>
+    unsigned collect(detail::worker_data& local, std::size_t count, unsigned reasons) noexcept {
         if (reasons & external) {
             local.poll_inbox = true;
         }
-        if ((reasons & remote) && incoming) {
+        unsigned pending = idle;
+        if (auto sources = reasons & remote; sources && incoming) {
             detail::intrusive_queue<detail::returned_block> returned;
-            for (std::size_t from = 0; from < count; ++from) {
-                if (from != local.id) {
-                    incoming[from].responses.drain(local.responses);
-                    incoming[from].requests.drain(local.requests);
-                    auto& resumptions = incoming[from].continuations;
-                    if (!resumptions.empty()) {
-                        resumptions.drain(detail::dispatcher.ready);
+            auto collect_from = [&](std::size_t from) {
+                return from != local.id &&
+                       incoming[from].collect<Polling>(local.responses, local.requests,
+                                                       detail::dispatcher.ready, returned);
+            };
+            if (sources == remote) {
+                // Also used for the unconditional final drain.
+                for (std::size_t from = 0; from < count; ++from) {
+                    if (collect_from(from)) {
+                        pending = remote;
                     }
-                    auto& returns = incoming[from].returns;
-                    if (!returns.empty()) {
-                        returns.drain(returned);
+                }
+            } else {
+                while (sources) {
+                    const auto bit = std::countr_zero(sources);
+                    sources &= sources - 1;
+                    // All senders sharing this bit must be visited, even
+                    // when an earlier member of the group needs more work.
+                    for (std::size_t from = bit - first_source_bit; from < count; from += groups) {
+                        if (collect_from(from)) {
+                            pending |= 1u << bit;
+                        }
                     }
                 }
             }
@@ -214,6 +249,7 @@ struct alignas(64) scheduler::shard {
                 local.storage->accept(returned);
             }
         }
+        return pending;
     }
 };
 
@@ -364,7 +400,7 @@ void scheduler::flush(detail::worker_data& local) noexcept {
         // All lanes are visible before this single release operation. Never
         // skip it based on a stale load of an already posted event.
         ++local.stats.signals;
-        local.stats.notifications += target.wake(shard::remote);
+        local.stats.notifications += target.wake(local.remote_signal);
     }
 }
 
@@ -385,7 +421,7 @@ void scheduler::post(std::size_t id, detail::ready_node& first, detail::ready_no
 
 void scheduler::run(std::size_t id, std::latch& started) {
     auto& source = shards_[id];
-    detail::worker_data local{this, id};
+    detail::worker_data local{this, id, shard::signal_for(id, count_)};
     try {
         detail::apply_placement(options_, id);
         local.storage = new detail::shard_storage(
@@ -430,10 +466,21 @@ void scheduler::run_loop(detail::worker_data& local) noexcept {
     auto& queue = detail::dispatcher;
     auto spins = std::min<std::size_t>(128, options_.spin_limit);
     const auto inbox_budget = options_.inbox_budget;
+    constexpr std::size_t quota = 64;
+    std::size_t replies = 0;
+    unsigned pending = shard::idle;
     for (;;) {
-        if (source.event.load(std::memory_order_relaxed) != shard::idle) {
-            const auto reasons = source.event.exchange(shard::idle, std::memory_order_acquire);
-            source.collect(local, count_, reasons);
+        const auto signalled = source.event.load(std::memory_order_relaxed) != shard::idle;
+        if (signalled || (Polling && pending)) {
+            auto reasons = signalled ? source.event.exchange(shard::idle, std::memory_order_acquire)
+                                     : shard::idle;
+            if constexpr (Polling) {
+                reasons |= pending;
+            }
+            pending = source.collect<Polling>(local, count_, reasons);
+            if constexpr (Polling) {
+                local.stats.remote_deferrals += pending != shard::idle;
+            }
             if (reasons & shard::stopping) {
                 local.retiring = true;
                 if constexpr (!Polling) {
@@ -453,7 +500,7 @@ void scheduler::run_loop(detail::worker_data& local) noexcept {
         if (!Polling && local.empty()) {
             if (source.closed.load(std::memory_order_acquire) && !queue.suspended &&
                 !local.outstanding) {
-                source.collect(local, count_, shard::remote);
+                source.collect<false>(local, count_, shard::remote);
                 if (!local.empty()) {
                     continue; // Apply the same budgets to the final drain.
                 }
@@ -462,13 +509,15 @@ void scheduler::run_loop(detail::worker_data& local) noexcept {
                 }
                 // An accepted producer still owes us a link and a wakeup.
             }
-            source.wait(spins, options_.spin_limit);
+            // A large outstanding count alone can just mean slow I/O. Back
+            // off once, only after a burst that ran no local continuations.
+            source.wait(spins, options_.spin_limit, replies >= 8 && local.outstanding > quota);
+            replies = 0;
             continue;
         }
         // Bound each lane independently: a busy sender cannot starve replies,
         // ordinary continuations or the next poll of the external inbox.
-        constexpr std::size_t quota = 64;
-        for (std::size_t i = 0; i < quota && !local.responses.empty(); ++i) {
+        for (replies = 0; replies < quota && !local.responses.empty(); ++replies) {
             auto* reply = local.responses.pop();
             reply->process(reply);
             --local.outstanding;
@@ -483,6 +532,7 @@ void scheduler::run_loop(detail::worker_data& local) noexcept {
         auto left = quota;
         auto* node = queue.ready.head;
         if (node) {
+            replies = 0;
             do {
                 if (node == queue.ready.tail) [[unlikely]] {
                     // Only the last node can transfer directly to another turn.
@@ -509,7 +559,9 @@ void scheduler::run_loop(detail::worker_data& local) noexcept {
         if (local.dirty) {
             flush(local);
         }
-        if (drained) {
+        // The normal loop takes whole snapshots. Finish any partial FIFO
+        // reversal before switching to it, including during shutdown.
+        if (drained && !pending) {
             return;
         }
     }

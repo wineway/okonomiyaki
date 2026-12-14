@@ -57,6 +57,37 @@ void check_values() {
     expect_throw<std::domain_error>([&] { (void)failure.get(); });
 }
 
+void check_wait_limits() {
+    using namespace std::chrono;
+    rt::promise<int> producer;
+    auto value = producer.get_future();
+    CHECK(value.wait_for(hours::min()) == std::future_status::timeout);
+    CHECK(value.wait_for(-1ns) == std::future_status::timeout);
+    CHECK(value.wait_for(0ns) == std::future_status::timeout);
+
+    // A positive unfinished wait on a worker must reach the blocking guard.
+    // Keep the promise pending to make this deterministic without sleeps.
+    rt::scheduler pool{1};
+    pool.submit(0,
+                [&]() -> rt::task<> {
+                    expect_throw<std::logic_error>(
+                        [&] { (void)value.wait_for(nanoseconds::max()); });
+                    expect_throw<std::logic_error>([&] { (void)value.wait_for(hours::max()); });
+                    expect_throw<std::logic_error>(
+                        [&] { (void)value.wait_for(duration<double>::max()); });
+                    expect_throw<std::logic_error>(
+                        [&] { (void)value.wait_for(duration<unsigned long long>::max()); });
+                    co_return;
+                })
+        .get();
+
+    std::jthread deliver{[&] { producer.set_value(42); }};
+    CHECK(value.wait_for(nanoseconds::max()) == std::future_status::ready);
+    CHECK(value.wait_for(hours::max()) == std::future_status::ready);
+    CHECK(value.wait_for(hours::min()) == std::future_status::ready);
+    CHECK(value.get() == 42);
+}
+
 void check_bridge() {
     rt::promise<int> promise;
     std::future<int> result = promise.get_future();
@@ -203,9 +234,22 @@ void check_concurrent_release() {
     CHECK(destroyed.load() == count);
 }
 
+// Exercise the same ownership transitions for both inbox jobs and replies
+// sent back to an originating shard. Only the latter Future escapes its pool.
+template <class Factory>
+auto submit_to_zero(rt::scheduler& scheduler, Factory factory) {
+    if (scheduler.shard_count() == 1) {
+        return scheduler.submit(0, std::move(factory));
+    }
+    using result = decltype(scheduler.submit(0, std::move(factory)));
+    return scheduler
+        .submit(1, [&]() -> rt::task<result> { co_return scheduler.submit(0, std::move(factory)); })
+        .get();
+}
+
 // Force each order of completion, timed registration and consumer release.
-void check_queued_delivery() {
-    rt::scheduler scheduler{1};
+void check_queued_delivery(std::size_t shards) {
+    rt::scheduler scheduler{shards};
     std::latch entered{1}, go{1};
     auto gate = scheduler.submit(0, [&]() -> rt::task<> {
         entered.count_down();
@@ -216,20 +260,20 @@ void check_queued_delivery() {
     auto value = []() -> rt::task<int> {
         co_return 42;
     };
-    auto timed = scheduler.submit(0, value);
-    auto timed_bridge = scheduler.submit(0, value);
-    auto discarded = scheduler.submit(0, value);
-    auto delivered = scheduler.submit(0, value);
-    auto forwarded = scheduler.submit(0, value).share();
-    auto failure =
-        scheduler.submit(0, []() -> rt::task<int> { throw std::domain_error("queued failure"); });
+    auto timed = submit_to_zero(scheduler, value);
+    auto timed_bridge = submit_to_zero(scheduler, value);
+    auto discarded = submit_to_zero(scheduler, value);
+    auto delivered = submit_to_zero(scheduler, value);
+    auto forwarded = submit_to_zero(scheduler, value).share();
+    auto failure = submit_to_zero(
+        scheduler, []() -> rt::task<int> { throw std::domain_error("queued failure"); });
     CHECK(timed.wait_for(1ms) == std::future_status::timeout);
     CHECK(timed_bridge.wait_for(1ms) == std::future_status::timeout);
     std::future<int> converted = std::move(timed_bridge);
     CHECK(discarded.wait_for(1ms) == std::future_status::timeout);
     discarded = {};
     auto counted = std::make_shared<int>();
-    auto abandoned = scheduler.submit(0, [counted]() -> rt::task<std::shared_ptr<int>> {
+    auto abandoned = submit_to_zero(scheduler, [counted]() -> rt::task<std::shared_ptr<int>> {
         ++*counted;
         co_return counted;
     });
@@ -247,7 +291,7 @@ void check_queued_delivery() {
 
 // Publish a move-only result at the same time as the consumer drops its
 // Future, blocks, or switches to a std::future. Check exactly one destruction.
-void check_delivery_races() {
+void check_delivery_races(std::size_t shards) {
     struct tracked {
         std::atomic<unsigned>& count;
         explicit tracked(std::atomic<unsigned>& n) : count(n) {}
@@ -257,9 +301,9 @@ void check_delivery_races() {
     constexpr unsigned jobs = 2048;
     std::atomic<unsigned> destroyed{0};
     std::barrier start{2};
-    rt::scheduler scheduler{1};
+    rt::scheduler scheduler{shards};
     for (unsigned i = 0; i < jobs; ++i) {
-        auto result = scheduler.submit(0, [&]() -> rt::task<value> {
+        auto result = submit_to_zero(scheduler, [&]() -> rt::task<value> {
             auto p = std::make_unique<tracked>(destroyed);
             start.arrive_and_wait();
             co_return p;
@@ -287,10 +331,13 @@ void check_delivery_races() {
 }
 
 int main() {
-    check_queued_delivery();
-    check_delivery_races();
+    for (auto shards : {1U, 2U}) {
+        check_queued_delivery(shards);
+        check_delivery_races(shards);
+    }
     check_concurrent_release();
     check_values();
+    check_wait_limits();
     check_bridge();
     check_await();
     check_drain();

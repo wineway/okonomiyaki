@@ -95,6 +95,10 @@ public:
 template <class Node>
 class alignas(64) spsc_list {
     std::atomic<Node*> head_{nullptr};
+    // Owned only by the consumer. A detached snapshot may span several
+    // polls. Its oldest item is not known until the reversal is complete.
+    Node* cursor_ = nullptr;
+    intrusive_queue<Node> partial_;
 
     static Node* reverse(Node* first) noexcept {
         Node* result = nullptr;
@@ -108,7 +112,10 @@ class alignas(64) spsc_list {
     }
 
 public:
+    // Publishers only need to know whether the shared list is occupied.
+    // After detach they can reuse the ring while the consumer works.
     bool empty() const noexcept { return !head_.load(std::memory_order_acquire); }
+    bool reversing() const noexcept { return cursor_ != nullptr; }
 
     void publish(intrusive_queue<Node> batch) noexcept {
         auto* newest = reverse(batch.head);
@@ -119,15 +126,37 @@ public:
                                               std::memory_order_relaxed));
     }
 
-    void drain(intrusive_queue<Node>& out) noexcept {
-        auto* newest = head_.exchange(nullptr, std::memory_order_acq_rel);
-        out.append({reverse(newest), newest});
+    // Return true if another pass is needed without a new notification.
+    template <bool Polling = false>
+    bool drain(intrusive_queue<Node>& out) noexcept {
+        if constexpr (!Polling) {
+            auto* newest = head_.exchange(nullptr, std::memory_order_acq_rel);
+            out.append({reverse(newest), newest});
+            return false;
+        } else {
+            if (!cursor_) {
+                cursor_ = head_.exchange(nullptr, std::memory_order_acq_rel);
+                partial_.tail = cursor_;
+            }
+            constexpr std::size_t node_budget = 512;
+            for (std::size_t i = 0; i < node_budget && cursor_; ++i) {
+                auto* item = std::exchange(cursor_, cursor_->next);
+                item->next = partial_.head;
+                partial_.head = item;
+            }
+            if (cursor_) {
+                return true;
+            }
+            out.append(std::exchange(partial_, {}));
+            // A newer batch may have signalled while we owned this snapshot.
+            return !empty();
+        }
     }
 };
 
 // A ring slot transfers ownership of an entire linked batch. Neither side
-// touches the other end's links after publication. Reclaim all visible slots
-// with one release store, including when the snapshot spans the wrap point.
+// touches the other end's links after publication. Reclaim consumed slots
+// with one release store, including when a slice spans the wrap point.
 class spsc_channel {
     std::vector<message_queue> slots_;
     alignas(64) std::atomic<std::size_t> read_{0};
@@ -153,16 +182,19 @@ class spsc_channel {
         return true;
     }
 
-    void drain_ring(message_queue& out) noexcept {
+    template <bool Polling>
+    bool drain_ring(message_queue& out) noexcept {
         auto index = read_.load(std::memory_order_relaxed);
         const auto end = write_.load(std::memory_order_acquire);
         if (index != end) {
+            std::size_t slots_left = 16;
             do {
                 out.append(slots_[index]);
                 index = next(index);
-            } while (index != end);
+            } while (index != end && (!Polling || --slots_left));
             read_.store(index, std::memory_order_release);
         }
+        return index != end;
     }
 
 public:
@@ -180,15 +212,23 @@ public:
         overflow_.publish(batch);
     }
 
-    void drain(message_queue& out) noexcept {
+    template <bool Polling = false>
+    bool drain(message_queue& out) noexcept {
+        if constexpr (Polling) {
+            if (overflow_.reversing()) {
+                // Any ring slots published after detach are newer. Revisit
+                // them even if their notification has already been consumed.
+                return overflow_.drain<true>(out) || drain_ring<true>(out);
+            }
+        }
         // Snapshot overflow FIRST. While it is non-empty the producer cannot
         // reuse the ring. Detach it only after consuming all older ring slots.
         // A new spill after an empty snapshot signals another poll.
         const bool spilled = !overflow_.empty();
-        drain_ring(out);
-        if (spilled) {
-            overflow_.drain(out);
+        if (drain_ring<Polling>(out)) {
+            return true;
         }
+        return spilled && overflow_.drain<Polling>(out);
     }
 };
 
@@ -197,6 +237,21 @@ struct channels {
     spsc_channel responses;
     spsc_list<ready_node> continuations;
     spsc_list<returned_block> returns;
+
+    template <bool Polling>
+    bool collect(message_queue& replies, message_queue& work, ready_queue& ready,
+                 intrusive_queue<returned_block>& returned) noexcept {
+        // Service all four lanes even when one has used its entire slice.
+        bool more = responses.drain<Polling>(replies);
+        more |= requests.drain<Polling>(work);
+        if ((Polling && continuations.reversing()) || !continuations.empty()) {
+            more |= continuations.drain<Polling>(ready);
+        }
+        if ((Polling && returns.reversing()) || !returns.empty()) {
+            more |= returns.drain<Polling>(returned);
+        }
+        return more;
+    }
 };
 
 struct outbox {

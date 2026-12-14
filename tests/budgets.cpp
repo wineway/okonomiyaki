@@ -132,13 +132,25 @@ void check_external_returns(std::size_t budget) {
     owner.get();
 }
 
-void check_spsc_returns(bool with_external, std::size_t budget) {
+void check_spsc_returns(bool with_external, std::size_t budget, bool polling = false) {
     rt::scheduler_options options;
     options.future_reclaim_budget = budget;
     options.batch_size = 1;
     options.spin_limit = 0;
+    if (polling) {
+        options.make_pollers = [](std::size_t id) {
+            std::vector<rt::poller> list;
+            if (!id) {
+                list.emplace_back([](rt::poll_phase phase) noexcept {
+                    return phase == rt::poll_phase::draining ? rt::poll_result::drained
+                                                             : rt::poll_result::idle;
+                });
+            }
+            return list;
+        };
+    }
     rt::scheduler scheduler{2, options};
-    constexpr std::size_t count = 33;
+    const std::size_t count = polling ? 1025 : 33;
     const auto total = count + (with_external ? 11 : 0);
     auto values = scheduler.submit(0, make_results(total)).get();
     std::latch entered{1}, resume{1};
@@ -163,6 +175,15 @@ void check_spsc_returns(bool with_external, std::size_t budget) {
     sender.get();
     auto observer = scheduler.submit(0, [&]() -> rt::task<> {
         auto reclaimed = transport().future_reclaimed;
+        if (polling) {
+            // The peer list is detached, but its FIFO prefix is not ready.
+            CHECK(!reclaimed && transport().remote_deferrals == 1);
+            while (!reclaimed) {
+                co_await rt::this_shard::yield();
+                reclaimed = transport().future_reclaimed;
+            }
+            CHECK(transport().remote_deferrals == 2);
+        }
         CHECK(reclaimed == options.future_reclaim_budget);
         while (reclaimed < total) {
             co_await rt::this_shard::yield();
@@ -218,5 +239,6 @@ int main() {
     check_spsc_returns(false, 5);
     check_spsc_returns(true, 5);
     check_spsc_returns(true, 1);
+    check_spsc_returns(false, 5, true);
     check_detach();
 }
