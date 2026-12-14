@@ -37,6 +37,7 @@ target_sources(okonomiyaki
             include/okonomiyaki/runtime/poller.hpp
             include/okonomiyaki/runtime/scheduler.hpp
             include/okonomiyaki/runtime/task.hpp
+            include/okonomiyaki/runtime/when_all.hpp
 )
 target_compile_options(okonomiyaki PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow>
@@ -76,6 +77,8 @@ if(OKONOMIYAKI_BUILD_BENCHMARKS)
     target_link_libraries(okonomiyaki_calls PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_local benchmarks/local.cpp)
     target_link_libraries(okonomiyaki_local PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_when_all benchmarks/when_all.cpp)
+    target_link_libraries(okonomiyaki_when_all PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_paths benchmarks/paths.cpp)
     target_link_libraries(okonomiyaki_paths PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_fanout benchmarks/fanout.cpp)

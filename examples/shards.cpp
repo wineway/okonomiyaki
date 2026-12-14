@@ -2,7 +2,6 @@
 
 #include <iostream>
 #include <numeric>
-#include <utility>
 #include <vector>
 
 namespace rt = okonomiyaki::runtime;
@@ -18,9 +17,8 @@ rt::task<int> sum_partition() {
 int main() {
     rt::scheduler scheduler{2};
     auto total = scheduler.submit(0, [&scheduler]() -> rt::task<int> {
-        auto remote = scheduler.submit(1, sum_partition);
-        const int left = co_await sum_partition();
-        const int right = co_await std::move(remote);
+        auto [left, right] =
+            co_await rt::when_all(sum_partition(), scheduler.submit(1, sum_partition));
         co_return left + right;
     });
     const int sum = total.get();

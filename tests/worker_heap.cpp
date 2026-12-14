@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <new>
+#include <vector>
 
 namespace rt = okonomiyaki::runtime;
 
@@ -101,6 +102,14 @@ void check_workers(bool cached) {
         .submit(0,
                 [&]() -> rt::task<> {
                     check_burst();
+                    auto [a, b] = co_await rt::when_all(answer(), answer());
+                    CHECK(a == 42 && b == 42);
+                    std::pmr::vector<rt::task<int>> children{rt::this_shard::resource()};
+                    for (int i = 0; i < 128; ++i) {
+                        children.push_back(answer());
+                    }
+                    auto values = co_await rt::when_all(std::move(children));
+                    CHECK(values.size() == 128 && values.back() == 42);
                     std::array<rt::future<int>, 256> pending;
                     for (int round = 0; round < 128; ++round) {
                         auto* arena = rt::this_shard::resource();
@@ -112,8 +121,14 @@ void check_workers(bool cached) {
                             pending[i] = i % 3 ? scheduler.submit(i % 2, answer)
                                                : scheduler.submit(i % 2, answer());
                         }
-                        for (auto& result : pending) {
-                            CHECK(co_await std::move(result) == 42);
+                        if (round % 2) {
+                            for (auto item : co_await rt::when_all(std::move(pending))) {
+                                CHECK(item == 42);
+                            }
+                        } else {
+                            for (auto& result : pending) {
+                                CHECK(co_await std::move(result) == 42);
+                            }
                         }
                     }
                 })

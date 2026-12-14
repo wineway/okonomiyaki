@@ -115,11 +115,12 @@ for (std::size_t i = 0; i < results.size(); ++i) {
 | --- | --- | --- |
 | 直接调用子协程 | `co_await increment(41)` | 直接进入子协程，完成后切回父协程 |
 | 在当前分片排队并立即等待 | `co_await increment(41).queued()` | 子协程启动和父协程恢复都遵守 FIFO，父协程持有子帧 |
+| 一起启动多个本地子协程 | `co_await rt::when_all(increment(1), increment(2))` | 子协程按参数顺序进入 FIFO，父协程等整组完成 |
 | 独立投递、批量提交或跨分片 | `auto f = scheduler.submit(id, increment(41));` | 调度器持有任务，结果可用 Future 稍后读取 |
 
-前两种调用都无需 Future。`queued()` 消费一个右值任务，等到 `co_await` 时才排队。
+前三种调用都无需 Future。`queued()` 消费一个右值任务，等到 `co_await` 时才排队。
 对于已经命名的任务，可写 `co_await std::move(work).queued()`。子任务属于当前工作的一部分，
-关闭期间仍可完成。需要让多个任务独立推进时，先调用多次 `submit`，再分别等待结果。
+关闭期间仍可完成。需要在等待前就启动任务时，先调用 `submit`，稍后再等待结果。
 
 同分片和外部线程的 `submit(id, factory)` 将工厂、队列节点和 Future 状态放进一次分配中。工厂排到队首
 时才创建业务协程，结束时直接交付结果或异常。即使提前丢弃 Future，已接收的任务仍会执行。
@@ -131,6 +132,38 @@ for (std::size_t i = 0; i < results.size(); ++i) {
 队列为空且本轮还有额度时，`await_suspend` 返回 `false`，直接恢复刚挂起的协程并扣除一次调度额度。
 额度用完后，协程重新排队。每轮最多进行 64 次本地调度，让收件箱、跨分片消息和 Poller 都有机会推进。
 这个限额只约束调度次数，长时间计算的任务仍需主动让出执行权。
+
+### 用 `when_all` 等待一组任务
+
+`scheduler.hpp` 已包含 [`when_all.hpp`](include/okonomiyaki/runtime/when_all.hpp)。
+在 `rt::task` 中可以同时等待惰性任务和已经提交的 Future。
+
+```cpp
+rt::task<int> sum(rt::scheduler& scheduler) {
+    auto remote = scheduler.submit(1, increment(19));
+    auto [left, right] = co_await rt::when_all(increment(21), std::move(remote));
+    co_return left + right;
+}
+```
+
+`when_all` 接管输入，已命名的任务、Future、容器或等待操作都要用 `std::move` 转移。
+到 `co_await` 时，本地子任务才一起入队，在当前分片上协作执行。已提交的 Future 继续在原来的
+分片推进。组内复用子任务已有的队列节点，等待 Future 时整组只用一个通知节点，
+无需为每项再创建 Future 或辅助协程。空组和全部就绪的 Future 直接返回。
+
+| 输入 | 按输入顺序返回的结果 |
+| --- | --- |
+| 多个 `rt::task<T>` 或 `rt::future<T>`，类型可以不同 | `std::tuple`，其中 `void` 对应 `std::monostate` |
+| 同类型的 `std::array` | 等长的 `std::array<T, N>` |
+| 同类型的 `std::vector` | `std::vector<T>`，沿用输入的分配器并重绑定到 `T` |
+| 其他同类型的右值输入范围 | 调用时将元素移入自有存储，返回 `std::vector<T>` |
+| 无参数，或结果类型全部为 `void` | `void` |
+
+成员执行失败时，仍会等其余成员完成，再按输入顺序抛出遇到的第一个异常。组内没有自动取消或
+并发数限制。已消费的 `task` 会在整组本地任务入队前报错。已提交的工作不受影响。
+本地子帧和 Future 状态由等待操作持有到取完结果，处理大量任务时建议分批等待。
+组内相互依赖的 Promise 要显式完成，避免等待其他子帧析构。使用 `this_shard::resource()` 的
+PMR 容器和结果都要留在所属分片。
 
 ### 跨分片批处理
 
@@ -511,6 +544,15 @@ python3 benchmarks/compare/local.py build/release/okonomiyaki_calls --cpu 2 --ro
 
 ```sh
 python3 benchmarks/compare/local.py build/release/okonomiyaki_local --cpu 2 --rounds 15 --output build/local.csv
+```
+
+[批量等待基准](benchmarks/when_all.cpp) 对比同分片的三种方式。`loop` 先提交整组再逐项等待，
+`futures` 对同一批提交使用 `when_all`，`tasks` 直接聚合本地任务。每项耗时包含任务创建、
+调度和取回结果。窗口为 2 或 64，带 `yield` 的每个子任务会让出一次。
+详见[批量等待实测](benchmarks/compare/when_all.md)。
+
+```sh
+python3 benchmarks/compare/local.py build/release/okonomiyaki_when_all --cpu 2 --rounds 15 --output build/when_all.csv
 ```
 
 `./build/release/okonomiyaki_paths` 分别禁用 SPSC、帧缓存或工作线程自旋，测量嵌套协程

@@ -16,6 +16,8 @@ namespace detail {
 
 template <class T>
 class queued_task;
+template <class Inputs>
+class when_all_awaiter;
 
 // A scheduled root transfers its result directly to the owning job.
 // Nested tasks use symmetric transfer to their parent instead.
@@ -171,6 +173,12 @@ public:
         future<U> await_transform(future<U>&& result) const noexcept {
             return std::move(result);
         }
+
+        template <class Inputs>
+        detail::when_all_awaiter<Inputs>
+        await_transform(detail::when_all_awaiter<Inputs>&& group) const noexcept {
+            return std::move(group);
+        }
     };
 
     task(task&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
@@ -207,6 +215,8 @@ public:
 private:
     friend class scheduler;
     friend class detail::queued_task<T>;
+    template <class>
+    friend class detail::when_all_awaiter;
     explicit task(handle_type handle) noexcept : handle_(handle) {}
 
     handle_type handle_;

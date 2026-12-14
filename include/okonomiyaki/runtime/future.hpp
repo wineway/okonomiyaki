@@ -20,6 +20,9 @@ template <class T>
 class promise;
 
 namespace detail {
+template <class>
+struct all_item;
+
 void resume_on(worker_context& home, ready_node& node) noexcept;
 [[noreturn]] void throw_future_error(std::future_errc error);
 
@@ -271,6 +274,8 @@ class future {
     detail::state_owner<T> state_;
     friend class promise<T>;
     friend class scheduler;
+    template <class>
+    friend struct detail::all_item;
     explicit future(state_type& state) noexcept : state_(&state) {}
 
     state_type& state() const {
