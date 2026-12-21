@@ -60,6 +60,19 @@ target_compile_options(okonomiyaki PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
 
+# Clang can pass an unpadded frame size. Let it supply the alignment too,
+# including in application translation units that instantiate task<T>.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-fcoro-aligned-allocation" OKONOMIYAKI_HAS_CORO_ALIGNMENT)
+    if(OKONOMIYAKI_HAS_CORO_ALIGNMENT)
+        target_compile_options(okonomiyaki PUBLIC
+            $<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-fcoro-aligned-allocation>)
+        target_compile_definitions(okonomiyaki PUBLIC
+            $<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:OKONOMIYAKI_CLANG_ALIGNED_FRAMES=1>)
+    endif()
+endif()
+
 if(OKONOMIYAKI_ENABLE_SCHEDULER_PREFETCH)
     include(CheckCXXSourceCompiles)
     check_cxx_source_compiles("int main() { int x = 0; __builtin_prefetch(&x); }"

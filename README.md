@@ -404,6 +404,9 @@ int main() {
 - **容量不足时**，分配器会清空闲置帧缓存、回收空页并重试。没有合适的连续空间时抛出
   `std::bad_alloc`，不会退回系统堆。提交时分配失败由 `submit` 直接抛出，已接收工厂在目标分片
   创建协程帧失败则通过 Future 传递。大对象和高对齐需求可能因为碎片提前失败。
+- 用支持 [`-fcoro-aligned-allocation`](https://releases.llvm.org/21.1.0/tools/clang/docs/ClangCommandLineReference.html#cmdoption-fcoro-aligned-allocation)
+  的 Clang 配置本库时，CMake 目标会自动为运行时和使用方启用该选项。分配和回收都按编译器提供的对齐要求
+  补齐帧大小，让连续栈和帧缓存遵守相同的对齐规则。
 - 跨挂起点保留高对齐局部变量时，建议将对齐要求写在类型上，例如
   `struct alignas(64) buffer { unsigned char bytes[37]; };`。本机 GCC 15.2 的协程中，
   直接对局部数组指定 `alignas(64)` 仍可能得到未对齐的地址。依赖特定对齐时请在目标工具链上检查实际地址。

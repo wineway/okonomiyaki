@@ -5,6 +5,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -163,6 +164,26 @@ public:
                 chain = execution;
             }
         }
+
+#ifdef OKONOMIYAKI_CLANG_ALIGNED_FRAMES
+        // Round both operations alike so the size alone still determines
+        // the alignment, cache bin and offset of the frame tag.
+        static std::size_t aligned_size(std::size_t size, std::align_val_t alignment) noexcept {
+            const auto mask = static_cast<std::size_t>(alignment) - 1;
+            return (size + mask) & ~mask;
+        }
+        static void* operator new(std::size_t size, std::align_val_t alignment) {
+            const auto padded = aligned_size(size, alignment);
+            if (padded < size) {
+                throw std::bad_alloc();
+            }
+            return operator new(padded);
+        }
+        [[gnu::always_inline]] static void operator delete(void* ptr, std::size_t size,
+                                                           std::align_val_t alignment) noexcept {
+            operator delete(ptr, aligned_size(size, alignment));
+        }
+#endif
 
         static void* operator new(std::size_t size) {
             if (auto* chain = detail::dispatcher.chain) {

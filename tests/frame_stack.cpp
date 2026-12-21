@@ -308,6 +308,38 @@ rt::task<std::uintptr_t> aligned_root() {
     co_return address;
 }
 
+#ifdef OKONOMIYAKI_CLANG_ALIGNED_FRAMES
+// Check the physical address, even if the compiler assumes the requested alignment.
+std::uintptr_t observed_address(void* p) {
+    volatile auto address = reinterpret_cast<std::uintptr_t>(p);
+    return address;
+}
+
+rt::task<int> aligned_scalar(int seed) {
+    alignas(128) int local = seed;
+    const auto address = observed_address(&local);
+    CHECK(address % 128 == 0);
+    co_await rt::this_shard::yield();
+    CHECK(observed_address(&local) == address);
+    co_return local;
+}
+
+rt::task<> check_explicit_alignment() {
+    CHECK(co_await aligned_scalar(1) == 1);
+    auto child = aligned_scalar(2);
+    CHECK(co_await std::move(child) == 2);
+}
+
+void check_scalar_alignment(std::size_t stack_bytes) {
+    rt::scheduler_options options;
+    options.frame_stack_bytes = stack_bytes;
+    rt::scheduler pool{1, options};
+    for (int i = 0; i < 2; ++i) {
+        pool.submit(0, check_explicit_alignment).get();
+    }
+}
+#endif
+
 void check_cached_stack_alignment() {
     rt::scheduler_options options;
     options.frame_stack_bytes = bytes;
@@ -638,6 +670,9 @@ void check_pool_escape() {
 
 int main() {
     for (auto stack_bytes : {std::size_t{0}, bytes}) {
+#ifdef OKONOMIYAKI_CLANG_ALIGNED_FRAMES
+        check_scalar_alignment(stack_bytes);
+#endif
         check_submit_modes(stack_bytes, 128);
         check_submit_modes(stack_bytes, 0);
     }

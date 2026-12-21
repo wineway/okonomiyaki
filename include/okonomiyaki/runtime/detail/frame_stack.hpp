@@ -14,9 +14,8 @@
 
 namespace okonomiyaki::runtime::detail {
 
-// The size-only coroutine hook also serves frames with over-aligned
-// temporaries. Their alignment divides the padded size. Apply the same
-// conservative alignment to the exact-size pool and to each stack push.
+// Alignment divides the padded size. Apply the same conservative alignment
+// to all frames in an exact-size pool bin and to each stack push.
 inline std::size_t frame_alignment(std::size_t size) noexcept {
     return std::max(alignof(returned_block), size & (std::size_t{0} - size));
 }
