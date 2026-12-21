@@ -106,6 +106,14 @@ void check_workers(bool cached, std::size_t stack_bytes) {
                     using mode = rt::frame_stack_mode;
                     CHECK(co_await scheduler.submit<mode::enabled>(0, answer) == 42);
                     CHECK(co_await scheduler.submit<mode::disabled>(1, answer) == 42);
+                    auto remote = [&] {
+                        return scheduler.submit(1, answer);
+                    };
+                    auto double_value = [](int x) {
+                        return x * 2;
+                    };
+                    CHECK(co_await rt::fuse(remote).then(double_value) == 84);
+                    CHECK(co_await rt::fuse(remote).then(double_value).as_task() == 84);
                     auto [a, b] = co_await rt::when_all{answer(), answer()};
                     CHECK(a == 42 && b == 42);
                     std::pmr::vector<rt::task<int>> children{rt::this_shard::resource()};

@@ -49,6 +49,7 @@ target_sources(okonomiyaki
             include/okonomiyaki/runtime/detail/frame_stack.hpp
             include/okonomiyaki/runtime/detail/shard_storage.hpp
             include/okonomiyaki/runtime/detail/worker.hpp
+            include/okonomiyaki/runtime/fuse.hpp
             include/okonomiyaki/runtime/future.hpp
             include/okonomiyaki/runtime/poller.hpp
             include/okonomiyaki/runtime/scheduler.hpp

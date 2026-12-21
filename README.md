@@ -69,8 +69,9 @@ int main() {
   调度器在目标分片调用工厂，并让工厂及其值捕获存活到协程结束。
   带捕获的协程 lambda 应直接作为工厂传入，避免临时闭包提前销毁。
   模板参数 [`rt::frame_stack_mode`](#按调用链分配协程帧) 可单独选择本次提交的帧分配方式。
-- `task<T>` 支持值和 `void`，只能移动和消费一次。使用 `co_await` 等待子任务或
-  `rt::future<T>`，使用 `co_await rt::this_shard::yield()` 将当前协程放到本分片队尾。
+- `task<T>` 支持值和 `void`，只能移动和消费一次。使用 `co_await` 等待子任务、
+  `rt::future<T>` 或 [`fuse` 组合对象](#在一个协程帧内组合-future-和同步计算)，
+  使用 `co_await rt::this_shard::yield()` 将当前协程放到本分片队尾。
 - `submit` 返回 `rt::future<T>`。在协程中使用 `co_await scheduler.submit(...)`
   或 `co_await std::move(result)`，完成后回到原分片。工作线程阻塞等待未完成的
   `rt::future` 会抛出 `std::logic_error`。调度器外可使用 `get()`、`wait()`、
@@ -137,6 +138,52 @@ for (std::size_t i = 0; i < results.size(); ++i) {
 队列为空且本轮还有额度时，`await_suspend` 返回 `false`，直接恢复刚挂起的协程并扣除一次调度额度。
 额度用完后，协程重新排队。每轮最多进行 64 次本地调度，让收件箱、跨分片消息和 Poller 都有机会推进。
 这个限额只约束调度次数，长时间计算的任务仍需主动让出执行权。
+
+### 在一个协程帧内组合 Future 和同步计算
+
+如果子函数只等待一个 `rt::future<T>`，之后做同步计算，可以用
+[`rt::fuse`](include/okonomiyaki/runtime/fuse.hpp) 让父协程直接等待该 Future。
+`scheduler.hpp` 已包含 `fuse.hpp`。
+
+```cpp
+#include <okonomiyaki/runtime/scheduler.hpp>
+
+namespace rt = okonomiyaki::runtime;
+
+rt::future<int> io();
+int f(int);
+int g(int);
+
+auto fn2() {
+    return rt::fuse<io>().then<g>();
+}
+
+rt::task<int> fn1() {
+    auto b = co_await fn2();
+    co_return f(b);
+}
+```
+
+`scheduler.submit(0, fn1)` 在目标分片创建一个根协程。`fn2()` 只构造组合对象，执行到
+`co_await` 才调用 `io()`。如果结果尚未就绪，Future 直接登记 `fn1` 为等待者。
+结果就绪后在同一个协程帧里依次执行 `g` 和 `f`，中间没有子协程切换或额外的 Future 状态。
+
+在已有协程中直接 `co_await fn2()`。需要独立提交时，在工厂内调用一次 `.as_task()` 创建惰性任务。
+
+```cpp
+auto one = scheduler.submit(0, [] { return fn2().as_task(); });
+auto both = scheduler.submit(0, [] { return fn2().then<f>().as_task(); });
+```
+
+- `fuse` 接受返回 `rt::future<T>` 的无参工厂。已有的 `task` 仍有自己的协程帧。
+  工厂若在内部另行提交任务，该任务仍独立执行。
+- `.then<g>()` 将函数编码在类型里。工厂和步骤也支持按值保存的闭包，例如
+  `rt::fuse([id] { return read(id); }).then([factor](int x) { return x * factor; })`。
+  组合对象只能移动，命名后用 `co_await std::move(op)` 消费。按值捕获的数据由等待者持有，
+  引用捕获的对象需要保持有效。大捕获和编译器保留的临时副本都会占用帧空间。
+- 每步同步消费上一步的值，返回新值或 `void`。若上一步返回 `void`，下一步不接收参数。
+  不支持步骤返回引用或继续等待另一个任务。工厂、Future 或步骤抛出异常时跳过后续步骤，
+  异常交给当前 `co_await` 或最外层任务。多个等待点、异步分支和独立调度仍可写在普通 `task` 里。
 
 ### 用 `when_all` 等待一组任务
 

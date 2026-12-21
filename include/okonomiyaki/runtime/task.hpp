@@ -15,6 +15,8 @@
 namespace okonomiyaki::runtime {
 template <class Inputs>
 struct when_all;
+template <class Start, class Finish>
+class fused;
 
 namespace detail {
 
@@ -257,6 +259,11 @@ public:
         template <class U>
         future<U> await_transform(future<U>&& result) const noexcept {
             return std::move(result);
+        }
+
+        template <class Start, class Finish>
+        auto await_transform(fused<Start, Finish> operation) const {
+            return std::move(operation).operator co_await();
         }
 
         template <class Inputs>
