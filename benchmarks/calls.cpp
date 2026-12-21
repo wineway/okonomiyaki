@@ -54,29 +54,17 @@ rt::task<> turns(std::size_t count) {
 rt::task<> round_robin(rt::scheduler& scheduler) {
     std::array<rt::future<void>, 64> tasks;
     for (auto& task : tasks) {
-        task = scheduler.submit(0, turns(iterations / tasks.size()));
+        task = scheduler.submit(0, [count = iterations / tasks.size()] { return turns(count); });
     }
     for (auto& task : tasks) {
         co_await std::move(task);
     }
 }
 
-// The previous runtime required submit for the same FIFO contract. The
-// separate prebuilt_submit row always exercises that API on both builds.
-template <bool QueueDirectly, class Task>
-auto queue_child(rt::scheduler& scheduler, Task child) {
-    if constexpr (QueueDirectly && requires { std::move(child).queued(); }) {
-        return std::move(child).queued();
-    } else {
-        return scheduler.submit(0, std::move(child));
-    }
-}
-
-template <bool QueueDirectly>
-rt::task<> prebuilt(rt::scheduler& scheduler) {
+rt::task<> queued_children() {
     auto value = seed;
     for (std::size_t i = 0; i < iterations; ++i) {
-        value = co_await queue_child<QueueDirectly>(scheduler, steps::child(value));
+        value = co_await steps::child(value).queued();
     }
     verify(value, seed + iterations);
 }
@@ -100,8 +88,7 @@ rt::task<> run(rt::scheduler& scheduler) {
     co_await sample("yield_1", turns(iterations), iterations);
     co_await sample("yield_64", round_robin(scheduler), iterations);
     co_await sample("submit_1", submitted(scheduler), iterations);
-    co_await sample("prebuilt_submit", prebuilt<false>(scheduler), iterations);
-    co_await sample("queued_child", prebuilt<true>(scheduler), iterations);
+    co_await sample("queued_child", queued_children(), iterations);
 }
 } // namespace
 

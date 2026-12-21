@@ -5,7 +5,6 @@
 
 #include <array>
 #include <atomic>
-#include <cstring>
 #include <new>
 #include <utility>
 
@@ -20,17 +19,11 @@ struct returned_block {
     block_kind kind;
 };
 
-// The trailer keeps the original alignment and survives migration of an
-// unstarted task. The compiler knows the size at most delete sites.
-inline shard_storage* frame_owner(void* ptr, std::size_t size) noexcept {
-    shard_storage* owner;
-    std::memcpy(&owner, static_cast<std::byte*>(ptr) + size, sizeof(owner));
-    return owner;
-}
+class frame_stack;
 
 // A single hot frame per exact size needs no link in its payload. Keep
 // additional frames in the same bin so a burst also hits without a call
-// back into the scheduler. With a zero limit dispatcher.frames stays null.
+// back into the scheduler.
 struct frame_slots {
     struct entry {
         entry* next;
@@ -52,12 +45,12 @@ struct frame_slots {
             return frame;
         }
 
-        bool put(void* frame, std::size_t limit) noexcept {
+        bool put(void* frame, std::size_t extra_limit) noexcept {
             if (!first) [[likely]] {
                 first = frame;
                 return true;
             }
-            if (count == limit) {
+            if (count == extra_limit) {
                 return false;
             }
             rest = ::new (frame) entry{rest};
@@ -70,18 +63,34 @@ struct frame_slots {
     std::array<bin, max_size / sizeof(void*)> bins{};
     std::size_t hits = 0;
     std::size_t misses = 0;
-    const std::size_t extra_limit;
+    std::size_t stack_allocations = 0;
+    std::size_t stack_frames = 0;
+    frame_stack* spare = nullptr;
+    const std::size_t limit;
+    const std::size_t stack_bytes;
 
-    explicit frame_slots(std::size_t limit) noexcept : extra_limit(limit ? limit - 1 : 0) {}
+    frame_slots(std::size_t capacity, std::size_t bytes) noexcept
+        : limit(capacity), stack_bytes(bytes) {}
     static constexpr bool accepts(std::size_t size) noexcept {
         return size > 0 && size <= max_size && size % sizeof(void*) == 0;
     }
     bin& slot(std::size_t size) noexcept { return bins[size / sizeof(void*) - 1]; }
+
+    void* take(std::size_t size) noexcept {
+        auto* ptr = slot(size).take();
+        if (ptr) [[likely]] {
+            ++hits;
+        }
+        return ptr;
+    }
+    bool put(void* ptr, std::size_t size) noexcept { return slot(size).put(ptr, limit - 1); }
 };
 
 // States and lazy frames may outlive the worker. Count outstanding blocks on
 // their owner only. Foreign frees reuse the payload itself as a return message.
 class shard_storage final {
+    friend class frame_stack;
+
 public:
     frame_slots slots;
 
@@ -119,6 +128,11 @@ private:
         --live_;
     }
 
+    void recycle_frame(void* block, std::size_t bytes, std::size_t alignment) noexcept {
+        arena_.deallocate(block, bytes, alignment);
+        --live_;
+    }
+
     void recycle(returned_block* item) noexcept;
     bool return_to_owner(returned_block& item) noexcept;
     void retire() noexcept;
@@ -127,8 +141,8 @@ private:
 
 public:
     shard_storage(std::size_t home, std::size_t capacity, std::size_t budget, bool pool_states,
-                  bool pool_jobs, std::size_t frames_per_size)
-        : slots(frames_per_size), home_(home),
+                  bool pool_jobs, std::size_t frames_per_size, std::size_t frame_stack_bytes)
+        : slots(frames_per_size, frame_stack_bytes), home_(home),
           arena_(capacity, [this] noexcept { clear_frames(); }), pool_states_(pool_states),
           pool_jobs_(pool_jobs), budget_(budget) {}
 
@@ -192,8 +206,7 @@ public:
     }
     void deallocate_frame(void* block, std::size_t bytes, std::size_t alignment) noexcept {
         if (current_storage() == this) {
-            arena_.deallocate(block, bytes, alignment);
-            --live_;
+            recycle_frame(block, bytes, alignment);
         } else {
             return_foreign(block, bytes, alignment, block_kind::frame);
         }

@@ -39,7 +39,7 @@ auto children(std::size_t base, std::index_sequence<I...>) {
 rt::task<> groups(std::size_t count) {
     for (std::size_t base = 0; base < count; base += window) {
         auto tasks = children(base, std::make_index_sequence<window>{});
-        auto values = co_await rt::when_all(std::move(tasks));
+        auto values = co_await rt::when_all{std::move(tasks)};
         for (std::size_t i = 0; i < window; ++i) {
             verify(values[i], base + i);
         }
@@ -61,7 +61,7 @@ rt::task<> submit(rt::scheduler& pool, std::size_t destination, std::size_t coun
 rt::task<> rotate(rt::scheduler& pool, std::size_t count) {
     std::array<rt::future<void>, window> pending;
     for (auto& task : pending) {
-        task = pool.submit(0, turns(count / window));
+        task = pool.submit(0, [count] { return turns(count / window); });
     }
     for (auto& task : pending) {
         co_await std::move(task);
@@ -90,22 +90,22 @@ rt::task<> interleaved(std::size_t count) {
 
 void run(rt::scheduler& pool, std::string_view workload, std::size_t count) {
     if (workload == "yield_1") {
-        pool.submit(0, turns(count)).get();
+        pool.submit(0, [count] { return turns(count); }).get();
     } else if (workload == "yield_64") {
-        pool.submit(0, rotate(pool, count)).get();
+        pool.submit(0, [&pool, count] { return rotate(pool, count); }).get();
     } else if (workload == "nested") {
-        pool.submit(0, nested<false>(count)).get();
+        pool.submit(0, [count] { return nested<false>(count); }).get();
     } else if (workload == "queued") {
-        pool.submit(0, nested<true>(count)).get();
+        pool.submit(0, [count] { return nested<true>(count); }).get();
     } else if (workload == "interleaved") {
-        pool.submit(0, interleaved(count)).get();
+        pool.submit(0, [count] { return interleaved(count); }).get();
     } else if (workload == "when_all") {
-        pool.submit(0, groups(count)).get();
+        pool.submit(0, [count] { return groups(count); }).get();
     } else if (workload == "submit") {
-        pool.submit(0, submit(pool, 0, count)).get();
+        pool.submit(0, [&pool, count] { return submit(pool, 0, count); }).get();
     } else if (workload == "remote") {
-        auto first = pool.submit(0, submit(pool, 1, count / 2));
-        pool.submit(1, submit(pool, 0, count / 2)).get();
+        auto first = pool.submit(0, [&pool, count] { return submit(pool, 1, count / 2); });
+        pool.submit(1, [&pool, count] { return submit(pool, 0, count / 2); }).get();
         first.get();
     } else {
         throw std::invalid_argument("unknown workload");

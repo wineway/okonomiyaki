@@ -18,7 +18,7 @@ int main() {
     rt::scheduler scheduler{2};
     auto total = scheduler.submit(0, [&scheduler]() -> rt::task<int> {
         auto [left, right] =
-            co_await rt::when_all(sum_partition(), scheduler.submit(1, sum_partition));
+            co_await rt::when_all{sum_partition(), scheduler.submit(1, sum_partition)};
         co_return left + right;
     });
     const int sum = total.get();

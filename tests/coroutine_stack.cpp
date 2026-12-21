@@ -88,7 +88,7 @@ rt::task<> check_creation_paths() {
     }
     co_await std::move(deferred);
     co_await make_child(self).queued();
-    co_await rt::when_all(make_child(self), make_child(self));
+    co_await rt::when_all{make_child(self), make_child(self)};
     co_await make_child(self);
     auto factory = [self] {
         return check_caller(self);
@@ -150,16 +150,16 @@ rt::task<> nested(rt::scheduler& pool, node* parent) {
     CHECK(running(parent) == self);
 
     // Put a peer ahead of the queued child. The peer is a new logical root.
-    auto peer = pool.submit(0, leaf(nullptr));
+    auto peer = pool.submit(0, [] { return leaf(nullptr); });
     CHECK(current() == self);
     co_await leaf(self).queued();
     CHECK(running(parent) == self);
     co_await std::move(peer);
     CHECK(running(parent) == self);
 
-    co_await rt::when_all(leaf(self), leaf(self), retiring({self}));
+    co_await rt::when_all{leaf(self), leaf(self), retiring({self})};
     CHECK(running(parent) == self);
-    co_await rt::when_all(std::array{leaf(self), leaf(self)});
+    co_await rt::when_all{std::array{leaf(self), leaf(self)}};
     CHECK(running(parent) == self);
     co_await retiring({self});
     co_await retiring({self}).queued();
@@ -171,7 +171,7 @@ rt::task<> nested(rt::scheduler& pool, node* parent) {
             } else if (kind == call::queued) {
                 co_await leaf(self, true).queued();
             } else {
-                co_await rt::when_all(leaf(self, true), leaf(self));
+                co_await rt::when_all{leaf(self, true), leaf(self)};
             }
             CHECK(false);
         } catch (const std::domain_error&) {
@@ -185,7 +185,7 @@ rt::task<> nested(rt::scheduler& pool, node* parent) {
     std::uintptr_t child = 0, root = 0;
     co_await reused(self, child);
     const auto hits = rt::this_shard::frame_stats().hits;
-    co_await pool.submit(0, reused(nullptr, root));
+    co_await pool.submit(0, [&root] { return reused(nullptr, root); });
     CHECK(rt::this_shard::frame_stats().hits > hits && child == root);
     CHECK(running(parent) == self);
 
@@ -195,7 +195,7 @@ rt::task<> nested(rt::scheduler& pool, node* parent) {
             return retiring({nullptr});
         });
         CHECK(running(parent) == self);
-        co_await pool.submit(id, leaf(nullptr));
+        co_await pool.submit(id, [] { return leaf(nullptr); });
         CHECK(running(parent) == self);
         try {
             co_await pool.submit(id, []() -> rt::task<> {
@@ -210,9 +210,9 @@ rt::task<> nested(rt::scheduler& pool, node* parent) {
 
     rt::promise<void> ready;
     ready.set_value();
-    co_await rt::when_all(ready.get_future());
+    co_await rt::when_all{ready.get_future()};
     CHECK(running(parent) == self);
-    co_await rt::when_all(pool.submit(0, leaf(nullptr)));
+    co_await rt::when_all{pool.submit(0, [] { return leaf(nullptr); })};
     CHECK(running(parent) == self);
 }
 
@@ -223,9 +223,9 @@ rt::task<> wait(node* parent, rt::future<void> result, wait_kind kind) {
     if (kind == wait_kind::direct) {
         co_await std::move(result);
     } else if (kind == wait_kind::group) {
-        co_await rt::when_all(std::move(result));
+        co_await rt::when_all{std::move(result)};
     } else {
-        co_await rt::when_all(retiring({self}), std::move(result));
+        co_await rt::when_all{retiring({self}), std::move(result)};
     }
     CHECK(running(parent) == self);
     CHECK(rt::this_shard::id() == 0);
@@ -300,7 +300,7 @@ void check_workers(std::size_t capacity) {
     rt::scheduler pool{2, options};
     CHECK(mapped_pages() == 2 && pages[0] != pages[1]);
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
-    pool.submit(0, check_creation_paths()).get();
+    pool.submit(0, check_creation_paths).get();
 #endif
     pool.submit(0,
                 [&]() -> rt::task<> {

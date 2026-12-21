@@ -100,14 +100,13 @@ struct worker_data final : worker_context {
 
     static void dispatch(ready_node* node) noexcept {
         if (node->handle) [[likely]] {
-#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
-            dispatcher.set_current(node);
-#endif
+            dispatcher.activate(*node);
             node->handle.resume();
         } else {
             auto* entry = static_cast<queued_entry*>(node);
             entry->launch(entry);
         }
+        dispatcher.chain = nullptr;
     }
 
     bool empty() const noexcept {
@@ -148,8 +147,8 @@ void* allocate_frame(std::size_t bytes) {
     return new_block(owner, bytes);
 }
 
-void free_frame(void* frame, std::size_t bytes) noexcept {
-    delete_block(frame_owner(frame, bytes), frame, bytes);
+void free_frame(std::uintptr_t tag, void* frame, std::size_t bytes) noexcept {
+    delete_block(reinterpret_cast<shard_storage*>(tag), frame, bytes);
 }
 
 void resume_on(worker_context& home, ready_node& node) noexcept {
@@ -298,7 +297,8 @@ memory::arena_stats this_shard::memory_stats() {
 
 frame_pool_stats this_shard::frame_stats() {
     const auto& slots = detail::here().storage->slots;
-    frame_pool_stats stats{slots.hits + slots.misses, slots.hits, 0};
+    frame_pool_stats stats{slots.hits + slots.misses + slots.stack_frames, slots.hits, 0,
+                           slots.stack_allocations, slots.stack_frames};
     for (const auto& bin : slots.bins) {
         stats.cached += bin.count + (bin.first != nullptr);
     }
@@ -330,6 +330,11 @@ scheduler::scheduler(std::size_t shard_count, scheduler_options options)
       shards_(std::make_unique<shard[]>(count_)), quiescent_(static_cast<std::ptrdiff_t>(count_)) {
     if (options_.batch_size == 0) {
         throw std::invalid_argument("batch_size must be positive");
+    }
+    if (options_.frame_stack_bytes &&
+        (options_.frame_stack_bytes < detail::frame_stack::minimum_size() ||
+         options_.frame_stack_bytes > options_.memory_per_shard)) {
+        throw std::invalid_argument("frame_stack_bytes must fit a frame and the shard budget");
     }
     if (!options_.inbox_budget || !options_.future_reclaim_budget) {
         throw std::invalid_argument("inbox_budget and future_reclaim_budget must be positive");
@@ -440,9 +445,15 @@ void scheduler::run(std::size_t id, std::latch& started) {
     detail::worker_data local{this, id, shard::signal_for(id, count_)};
     try {
         detail::apply_placement(options_, id);
-        local.storage = new detail::shard_storage(
-            id, options_.memory_per_shard, options_.future_reclaim_budget,
-            options_.pool_future_states, options_.pool_remote_tasks, options_.frames_per_size);
+        // A forced stack is also available when plain submit() uses the pool.
+        // Reserve no memory until a root actually pushes its first frame.
+        const auto stack_bytes = options_.frame_stack_bytes
+                                     ? options_.frame_stack_bytes
+                                     : std::min(options_.memory_per_shard, std::size_t{32 * 1024});
+        local.storage =
+            new detail::shard_storage(id, options_.memory_per_shard, options_.future_reclaim_budget,
+                                      options_.pool_future_states, options_.pool_remote_tasks,
+                                      options_.frames_per_size, stack_bytes);
         source.storage = local.storage;
         local.job_storage = local.storage->jobs();
         if (count_ > 1 && options_.ring_capacity) {
@@ -456,7 +467,11 @@ void scheduler::run(std::size_t id, std::latch& started) {
                 }
             }
         }
-        detail::dispatcher = {&local, options_.frames_per_size ? local.storage : nullptr};
+        detail::dispatcher = {&local};
+        detail::dispatcher.default_frame_stack = options_.frame_stack_bytes != 0;
+        if (options_.frames_per_size) {
+            detail::dispatcher.frame_cache = local.storage;
+        }
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
         detail::dispatcher.open_stack();
 #endif

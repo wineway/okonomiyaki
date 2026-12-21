@@ -1,4 +1,4 @@
-set(components memory arena runtime concurrency future when_all shards transport local budgets ingress batch poller)
+set(components memory arena frame_stack runtime concurrency future when_all shards transport local budgets ingress batch poller)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(APPEND components worker_heap)
 endif()
@@ -11,6 +11,15 @@ foreach(component IN LISTS components)
     target_link_libraries(okonomiyaki_${component}_test PRIVATE okonomiyaki::okonomiyaki)
     add_test(NAME ${component} COMMAND okonomiyaki_${component}_test)
     set_tests_properties(${component} PROPERTIES TIMEOUT 30)
+endforeach()
+
+# Each invalid lifetime terminates its own process. The test arms its expected
+# failure handler only after the required frames are live.
+add_executable(okonomiyaki_frame_order_test frame_order.cpp)
+target_link_libraries(okonomiyaki_frame_order_test PRIVATE okonomiyaki::okonomiyaki)
+foreach(case IN ITEMS order root_order group_order vector_order escape foreign cross_thread)
+    add_test(NAME frame_stack_${case} COMMAND okonomiyaki_frame_order_test ${case})
+    set_tests_properties(frame_stack_${case} PROPERTIES TIMEOUT 30)
 endforeach()
 
 foreach(backend IN ITEMS mercury spdk)

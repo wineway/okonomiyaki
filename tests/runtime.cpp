@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace rt = okonomiyaki::runtime;
@@ -20,6 +21,14 @@ rt::task<void> fail() {
     co_await rt::this_shard::yield();
     throw std::domain_error("failure in child");
 }
+
+template <class Work>
+concept submittable =
+    requires(rt::scheduler& pool, Work&& work) { pool.submit(0, std::forward<Work>(work)); };
+
+static_assert(submittable<decltype(fail)>);
+static_assert(!submittable<rt::task<>> && !submittable<rt::task<int>>);
+static_assert(!submittable<rt::task<int>&>);
 
 rt::task<void> hold(std::shared_ptr<int> value) {
     ++*value;
@@ -39,9 +48,12 @@ void check_ownership() {
     CHECK(*value == 0);
 
     rt::scheduler scheduler{1};
-    auto work = increment(41);
-    auto first = scheduler.submit(0, std::move(work));
-    auto second = scheduler.submit(0, std::move(work));
+    // A factory that hands back a consumed task reports an error via the Future.
+    auto once = [work = increment(41)]() mutable {
+        return std::move(work);
+    };
+    auto first = scheduler.submit(0, std::move(once));
+    auto second = scheduler.submit(0, std::move(once));
     CHECK(first.get() == 42);
     expect_throw<std::logic_error>([&] { (void)second.get(); });
 }
@@ -64,9 +76,9 @@ rt::task<std::uintptr_t> inspect(std::size_t expected) {
 void check_tasks() {
     rt::scheduler scheduler{2};
     CHECK(scheduler.shard_count() == 2);
-    const auto first = scheduler.submit(0, inspect(0)).get();
-    CHECK(first == scheduler.submit(0, inspect(0)).get());
-    CHECK(first != scheduler.submit(1, inspect(1)).get());
+    const auto first = scheduler.submit(0, [] { return inspect(0); }).get();
+    CHECK(first == scheduler.submit(0, [] { return inspect(0); }).get());
+    CHECK(first != scheduler.submit(1, [] { return inspect(1); }).get());
 
     auto moved = scheduler.submit(
         1, [data = std::make_unique<int>(7)]() mutable -> rt::task<std::unique_ptr<int>> {
@@ -81,7 +93,7 @@ void check_tasks() {
     auto factory_failure = scheduler.submit(
         0, []() -> rt::task<int> { throw std::invalid_argument("failed before creating task"); });
     expect_throw<std::invalid_argument>([&] { (void)factory_failure.get(); });
-    CHECK(scheduler.submit(0, increment(1)).get() == 2);
+    CHECK(scheduler.submit(0, [] { return increment(1); }).get() == 2);
 }
 
 void check_local_fifo() {
@@ -111,7 +123,7 @@ void check_lifecycle() {
     expect_throw<std::logic_error>([] { (void)rt::this_shard::resource(); });
 
     rt::scheduler scheduler{1};
-    expect_throw<std::out_of_range>([&] { scheduler.submit(1, increment(1)); });
+    expect_throw<std::out_of_range>([&] { scheduler.submit(1, [] { return increment(1); }); });
     scheduler
         .submit(0,
                 [&]() -> rt::task<void> {
@@ -119,11 +131,11 @@ void check_lifecycle() {
                     co_return;
                 })
         .get();
-    auto pending = scheduler.submit(0, increment(41));
+    auto pending = scheduler.submit(0, [] { return increment(41); });
     scheduler.shutdown();
     scheduler.shutdown();
     CHECK(pending.get() == 42);
-    expect_throw<std::runtime_error>([&] { scheduler.submit(0, increment(0)); });
+    expect_throw<std::runtime_error>([&] { scheduler.submit(0, [] { return increment(0); }); });
 }
 
 int main() {

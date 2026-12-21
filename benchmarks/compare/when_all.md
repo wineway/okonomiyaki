@@ -1,6 +1,6 @@
 # 用 `when_all` 等待一组协程
 
-同分片的一组独立任务可以直接写 `co_await rt::when_all(a(), b())`。
+同分片的一组独立任务可以直接写 `co_await rt::when_all{a(), b()}`。
 在本机的三种短任务负载下，这种写法比整批提交后逐项等待节省 **36%–40%** 的时间。
 如果已经拿到了 Future，批量等待的主要作用是保证出错时也等完整组，并按输入顺序取回结果。
 对已经提交的本地短任务，逐项等待仍然更快。
@@ -10,7 +10,8 @@
 [基准代码](../when_all.cpp) · [32 轮原始数据](results/when_all.csv) · [接口说明](../../README.md#用-when_all-等待一组任务)
 
 每列为每项耗时的中位数，单位为 ns。三种方式都先让整组工作可以独立推进，再按顺序校验结果。
-`loop` 和 `futures` 都把预建的子任务提交到本分片，分别逐项等待和用 `when_all` 等待。
+测量时，`loop` 和 `futures` 都把预建的子任务提交到本分片，分别逐项等待和用 `when_all` 等待。
+当前基准在这两组中都提交工厂，轮到工厂执行时才创建子任务。
 `tasks` 将子任务直接交给 `when_all`。变化量用未舍入的中位数相对 `loop` 计算。
 
 | 负载 | `loop` | `futures` | `tasks` | Future 聚合变化 | 本地任务聚合变化 |
@@ -57,7 +58,7 @@ python3 benchmarks/compare/local.py build/release/okonomiyaki_when_all --cpu 4 -
 ```
 
 跨分片对照使用同一份 `fanout.cpp`。保留逐项等待的可执行文件，另编译一份仅在
-`drive` 提交完一窗后增加 `auto values = co_await rt::when_all(std::move(pending));`，
+`drive` 提交完一窗后增加 `auto values = co_await rt::when_all{std::move(pending)};`，
 把校验表达式中的 `co_await std::move(pending[i])` 换成 `values[i]`。
 两版轮换先后顺序，每组测试先各运行一次预热，再记录 24 轮和 96 轮。
 

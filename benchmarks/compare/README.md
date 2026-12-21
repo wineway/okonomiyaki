@@ -1,9 +1,13 @@
 # C++ 协程调度器与跨分片批处理
 
-本页记录跨分片批处理阶段的数据。后续测试见[协程与普通函数交替调用的栈采样及开销](coroutine_stack.md)、
+本页记录跨分片批处理阶段的数据。后续测试见[按调用链分配协程帧](frame_stack.md)、
+[协程与普通函数交替调用的栈采样及开销](coroutine_stack.md)、
 [批量等待 when_all](when_all.md)、
 [跨分片回包、轮询间隔与稀疏通信](transport.md)和[调度与分配实测](runtime-hot.md)。
 早期记录包括[分片内调度三阶段实测](local.md)、[普通函数调用基准](calls.md)和[分片预分配内存](memory.md)。
+
+历史报告中的 `prebuilt` 指直接提交已创建的任务。当前 [`submit` 接口](../../README.md#提交协程)只接受工厂，
+调用基准和分片内基准已移除这些测点。原始数据保留当时的接口和测量结果。
 
 [跨分片数据](results/batched.csv) · [分配与通知计数](results/batched-counts.csv) · [外部投递对照](results/batched-external.csv) · [五库数据](results/batch-schedulers.csv) · [复现方法](#复现)
 

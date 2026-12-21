@@ -57,20 +57,44 @@ auto tuple_item(I& item) {
     }
 }
 
-// Read in input order only after the last completion. An exception (including
-// a throwing move) can now unwind without leaving a live child behind.
-template <class... I>
-auto collect_all(std::tuple<I...>& items) {
-    return std::apply(
-        [](auto&... item) {
-            if constexpr ((std::is_void_v<all_value<I>> && ...)) {
-                (take_item(item), ...);
-            } else {
-                return std::tuple<decltype(tuple_item(item))...>{tuple_item(item)...};
-            }
-        },
-        items);
-}
+// Each input owns a separate base, even for repeated types. Aggregate
+// initialization visits the bases from left to right and destruction visits
+// them in reverse, including when a later initializer throws.
+template <std::size_t K, class I>
+struct all_slot {
+    I item;
+
+    all_slot(I&& input) noexcept : item(std::move(input)) {}
+    all_slot(all_slot&&) noexcept = default;
+    // Memberwise assignment would release the old group from first to last.
+    all_slot& operator=(all_slot&&) = delete;
+};
+
+template <class Indices, class... I>
+struct all_pack;
+
+template <std::size_t... K, class... I>
+struct all_pack<std::index_sequence<K...>, I...> : all_slot<K, I>... {
+    static constexpr bool tasks = (all_item<I>::local || ...);
+    static constexpr bool futures = (!all_item<I>::local || ...);
+
+    static constexpr bool empty() noexcept { return sizeof...(I) == 0; }
+
+    void for_each(auto add) { (add(all_slot<K, I>::item), ...); }
+
+    bool wait_next(std::size_t& index, auto visit) {
+        return ((K == index && visit(all_slot<K, I>::item)) || ...);
+    }
+
+    auto collect() {
+        if constexpr ((std::is_void_v<all_value<I>> && ...)) {
+            (take_item(all_slot<K, I>::item), ...);
+        } else {
+            return std::tuple<decltype(tuple_item(all_slot<K, I>::item))...>{
+                tuple_item(all_slot<K, I>::item)...};
+        }
+    }
+};
 
 template <class I, std::size_t N>
 auto collect_all(std::array<I, N>& items) {
@@ -115,18 +139,65 @@ struct future_cursor : queued_entry {
     std::size_t index = 0;
 };
 
+template <class R>
+concept all_range = std::ranges::input_range<R> && !std::is_lvalue_reference_v<R> &&
+                    all_input<std::ranges::range_value_t<R>> &&
+                    std::constructible_from<std::ranges::range_value_t<R>,
+                                            std::ranges::range_rvalue_reference_t<R>>;
+
 template <class Collection>
-struct all_traits {
-    static constexpr bool sequence = true;
+class all_sequence {
+    Collection items_;
+
+public:
     static constexpr bool tasks = all_item<typename Collection::value_type>::local;
     static constexpr bool futures = !tasks;
-};
 
-template <class... I>
-struct all_traits<std::tuple<I...>> {
-    static constexpr bool sequence = false;
-    static constexpr bool tasks = (all_item<I>::local || ...);
-    static constexpr bool futures = (!all_item<I>::local || ...);
+    all_sequence(Collection&& items) noexcept : items_(std::move(items)) {}
+    all_sequence(all_sequence&&) noexcept = default;
+
+    // Complete construction before materializing the range. If iteration
+    // throws, the destructor also unwinds the partially collected group.
+    template <all_range R>
+    all_sequence(R&& items) : all_sequence(Collection{}) {
+        if constexpr (std::ranges::sized_range<R>) {
+            items_.reserve(std::ranges::size(items));
+        }
+        auto pos = std::ranges::begin(items);
+        const auto end = std::ranges::end(items);
+        for (; pos != end; ++pos) {
+            items_.emplace_back(std::ranges::iter_move(pos));
+        }
+    }
+
+    ~all_sequence() {
+        // Arrays unwind their elements in reverse. A vector's destructor
+        // need not, so explicitly pop tasks, including on construction failure.
+        if constexpr (tasks && requires { items_.pop_back(); }) {
+            while (!items_.empty()) {
+                items_.pop_back();
+            }
+        }
+    }
+
+    bool empty() const noexcept { return items_.empty(); }
+
+    void for_each(auto add) {
+        for (auto& item : items_) {
+            add(item);
+        }
+    }
+
+    bool wait_next(std::size_t& index, auto visit) {
+        while (index < items_.size()) {
+            if (visit(items_[index])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    auto collect() { return collect_all(items_); }
 };
 
 // A local child points its existing root completion at the group in the
@@ -134,8 +205,7 @@ struct all_traits<std::tuple<I...>> {
 // A group with Futures additionally owns one reusable inbox/ready node.
 template <class Inputs>
 class [[nodiscard]] when_all_awaiter final
-    : private std::conditional_t<all_traits<Inputs>::futures, future_cursor, root_completion> {
-    using traits = all_traits<Inputs>;
+    : private std::conditional_t<Inputs::futures, future_cursor, root_completion> {
     Inputs inputs_;
     ready_node* parent_ = nullptr;
     std::size_t remaining_ = 0;
@@ -157,6 +227,9 @@ class [[nodiscard]] when_all_awaiter final
                 }
                 auto& child = item.handle_.promise();
                 child.destination = static_cast<root_completion*>(this);
+                // The parent retains the input frames until the join. Parallel
+                // branches must not interleave pushes on the parent's stack.
+                child.bind(nullptr);
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
                 child.node.parent = parent_;
 #endif
@@ -164,13 +237,7 @@ class [[nodiscard]] when_all_awaiter final
                 ++remaining_;
             }
         };
-        if constexpr (traits::sequence) {
-            for (auto& item : inputs_) {
-                add(item);
-            }
-        } else {
-            std::apply([&](auto&... item) { (add(item), ...); }, inputs_);
-        }
+        inputs_.for_each(add);
     }
 
     // Published work runs independently of its consumer. Observe one pending
@@ -211,78 +278,53 @@ class [[nodiscard]] when_all_awaiter final
     }
 
     bool wait_next(bool initial) noexcept {
-        if constexpr (traits::sequence) {
-            while (this->index < inputs_.size()) {
-                if (visit(inputs_[this->index], initial)) {
-                    return true;
-                }
-            }
-            return false;
-        } else {
-            return [&]<std::size_t... K>(std::index_sequence<K...>) {
-                return ((K == this->index && visit(std::get<K>(inputs_), initial)) || ...);
-            }(std::make_index_sequence<std::tuple_size_v<Inputs>>{});
-        }
+        return inputs_.wait_next(this->index, [&](auto& item) { return visit(item, initial); });
     }
 
     static void advance(queued_entry* entry) noexcept {
         auto& group = *static_cast<when_all_awaiter*>(entry);
         if (!group.wait_next(false)) {
             --dispatcher.suspended;
-            if (!traits::tasks || --group.remaining_ == 0) {
+            if (!Inputs::tasks || --group.remaining_ == 0) {
                 // This queued callback already took the parent's FIFO turn.
                 // Resumption can destroy the group, so don't touch it again.
-#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
-                dispatcher.set_current(group.parent_);
-#endif
+                dispatcher.activate(*group.parent_);
                 group.parent_->handle.resume();
             }
         }
     }
 
 public:
-    template <class... I>
-        requires std::constructible_from<Inputs, I&&...>
-    explicit when_all_awaiter(I&&... input) noexcept : inputs_(std::move(input)...) {}
+    explicit when_all_awaiter(Inputs&& inputs) noexcept : inputs_(std::move(inputs)) {}
 
-    // The intrusive node only becomes live in await_suspend. Never move its
-    // link (which can contain an atomic) with the unstarted inputs.
-    when_all_awaiter(when_all_awaiter&& other) noexcept : inputs_(std::move(other.inputs_)) {}
-
-    bool await_ready() const noexcept {
-        if constexpr (traits::sequence) {
-            return inputs_.empty();
-        } else {
-            return std::tuple_size_v<Inputs> == 0;
-        }
-    }
+    bool await_ready() const noexcept { return inputs_.empty(); }
 
     template <class P>
     bool await_suspend(std::coroutine_handle<P> caller) {
         (void)here();
         parent_ = &caller.promise().node;
         ready_queue batch;
-        if constexpr (traits::tasks) {
+        if constexpr (Inputs::tasks) {
             this->complete = &finish_child;
             prepare(batch); // Publish nothing if a task was already consumed.
         }
-        if constexpr (traits::futures) {
+        if constexpr (Inputs::futures) {
             this->launch = &advance;
             const bool pending = wait_next(true);
             if (pending) {
                 ++dispatcher.suspended;
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
-                if constexpr (!traits::tasks) {
+                if constexpr (!Inputs::tasks) {
                     dispatcher.set_current(nullptr);
                 }
 #endif
             }
-            if constexpr (!traits::tasks) {
+            if constexpr (!Inputs::tasks) {
                 return pending;
             }
             remaining_ += pending;
         }
-        if constexpr (traits::tasks) {
+        if constexpr (Inputs::tasks) {
             dispatcher.ready.append(batch);
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
             dispatcher.set_current(nullptr);
@@ -294,46 +336,36 @@ public:
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
     [[gnu::always_inline]] auto await_resume() {
         dispatcher.mark_resumed();
-        return collect_all(inputs_);
+        return inputs_.collect();
     }
 #else
-    auto await_resume() { return collect_all(inputs_); }
+    auto await_resume() { return inputs_.collect(); }
 #endif
 };
 } // namespace detail
 
-// Take ownership now. Lazy children enter the current shard's FIFO together
-// when awaited. Futures keep their original execution locations.
+// A single aggregate member permits brace elision for when_all{a(), b()}.
+// Parenthesized initialization cannot flatten the pack, so it cannot silently
+// change the creation order of stack frames. The queue node lives only in
+// the awaiter, which takes ownership even when awaiting a named group.
+template <class Inputs>
+struct [[nodiscard]] when_all {
+    Inputs inputs;
+
+    auto operator co_await() && noexcept {
+        return detail::when_all_awaiter<Inputs>{std::move(inputs)};
+    }
+};
+
 template <detail::all_input... I>
-[[nodiscard]] auto when_all(I&&... items) noexcept {
-    return detail::when_all_awaiter<std::tuple<I...>>{std::move(items)...};
-}
+when_all(I&&...) -> when_all<detail::all_pack<std::index_sequence_for<I...>, I...>>;
 
 template <detail::all_input I, std::size_t N>
-[[nodiscard]] auto when_all(std::array<I, N>&& items) noexcept {
-    return detail::when_all_awaiter<std::array<I, N>>{std::move(items)};
-}
+when_all(std::array<I, N>&&) -> when_all<detail::all_sequence<std::array<I, N>>>;
 
 template <detail::all_input I, class A>
-[[nodiscard]] auto when_all(std::vector<I, A>&& items) noexcept {
-    return detail::when_all_awaiter<std::vector<I, A>>{std::move(items)};
-}
+when_all(std::vector<I, A>&&) -> when_all<detail::all_sequence<std::vector<I, A>>>;
 
-// Own the elements of other ranges as well, including temporary views.
-template <std::ranges::input_range R>
-    requires(!std::is_lvalue_reference_v<R> && detail::all_input<std::ranges::range_value_t<R>> &&
-             std::constructible_from<std::ranges::range_value_t<R>,
-                                     std::ranges::range_rvalue_reference_t<R>>)
-[[nodiscard]] auto when_all(R&& items) {
-    std::vector<std::ranges::range_value_t<R>> owned;
-    if constexpr (std::ranges::sized_range<R>) {
-        owned.reserve(std::ranges::size(items));
-    }
-    auto pos = std::ranges::begin(items);
-    const auto end = std::ranges::end(items);
-    for (; pos != end; ++pos) {
-        owned.emplace_back(std::ranges::iter_move(pos));
-    }
-    return when_all(std::move(owned));
-}
+template <detail::all_range R>
+when_all(R&&) -> when_all<detail::all_sequence<std::vector<std::ranges::range_value_t<R>>>>;
 } // namespace okonomiyaki::runtime

@@ -46,6 +46,7 @@ target_sources(okonomiyaki
             include/okonomiyaki/memory/detail/size_class.hpp
             include/okonomiyaki/memory/local_pool_resource.hpp
             include/okonomiyaki/memory/shard_resource.hpp
+            include/okonomiyaki/runtime/detail/frame_stack.hpp
             include/okonomiyaki/runtime/detail/shard_storage.hpp
             include/okonomiyaki/runtime/detail/worker.hpp
             include/okonomiyaki/runtime/future.hpp
@@ -128,6 +129,8 @@ if(OKONOMIYAKI_BUILD_BENCHMARKS)
     target_link_libraries(okonomiyaki_when_all PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_paths benchmarks/paths.cpp)
     target_link_libraries(okonomiyaki_paths PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_frame_stack benchmarks/frame_stack.cpp)
+    target_link_libraries(okonomiyaki_frame_stack PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_fanout benchmarks/fanout.cpp)
     target_link_libraries(okonomiyaki_fanout PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_poller benchmarks/poller.cpp)

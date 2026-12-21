@@ -103,7 +103,7 @@ void check_external_returns(std::size_t budget) {
     options.future_reclaim_budget = budget;
     rt::scheduler scheduler{1, options};
     const auto count = 3 * budget + 1;
-    auto values = scheduler.submit(0, make_results(count)).get();
+    auto values = scheduler.submit(0, [count] { return make_results(count); }).get();
     std::latch entered{1}, resume{1};
     auto owner = scheduler.submit(0, [&]() -> rt::task<> {
         entered.count_down();
@@ -152,7 +152,7 @@ void check_spsc_returns(bool with_external, std::size_t budget, bool polling = f
     rt::scheduler scheduler{2, options};
     const std::size_t count = polling ? 1025 : 33;
     const auto total = count + (with_external ? 11 : 0);
-    auto values = scheduler.submit(0, make_results(total)).get();
+    auto values = scheduler.submit(0, [total] { return make_results(total); }).get();
     std::latch entered{1}, resume{1};
     auto gate = scheduler.submit(0, [&]() -> rt::task<> {
         entered.count_down();
@@ -207,7 +207,7 @@ void check_detach() {
         rt::scheduler_options options;
         options.future_reclaim_budget = 1;
         rt::scheduler scheduler{1, options};
-        values = scheduler.submit(0, make_results(count)).get();
+        values = scheduler.submit(0, [count] { return make_results(count); }).get();
         std::barrier start{5};
         std::vector<std::jthread> consumers;
         for (std::size_t k = 0; k < 4; ++k) {

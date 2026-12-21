@@ -91,10 +91,11 @@ void check_burst() {
     }
 }
 
-void check_workers(bool cached) {
+void check_workers(bool cached, std::size_t stack_bytes) {
     rt::scheduler_options options;
     options.pool_future_states = options.pool_remote_tasks = cached;
     options.frames_per_size = cached ? 64 : 0;
+    options.frame_stack_bytes = stack_bytes;
     rt::scheduler scheduler{2, options};
     worker_allocations = 0;
     measuring = true;
@@ -102,13 +103,16 @@ void check_workers(bool cached) {
         .submit(0,
                 [&]() -> rt::task<> {
                     check_burst();
-                    auto [a, b] = co_await rt::when_all(answer(), answer());
+                    using mode = rt::frame_stack_mode;
+                    CHECK(co_await scheduler.submit<mode::enabled>(0, answer) == 42);
+                    CHECK(co_await scheduler.submit<mode::disabled>(1, answer) == 42);
+                    auto [a, b] = co_await rt::when_all{answer(), answer()};
                     CHECK(a == 42 && b == 42);
                     std::pmr::vector<rt::task<int>> children{rt::this_shard::resource()};
                     for (int i = 0; i < 128; ++i) {
                         children.push_back(answer());
                     }
-                    auto values = co_await rt::when_all(std::move(children));
+                    auto values = co_await rt::when_all{std::move(children)};
                     CHECK(values.size() == 128 && values.back() == 42);
                     std::array<rt::future<int>, 256> pending;
                     for (int round = 0; round < 128; ++round) {
@@ -118,11 +122,10 @@ void check_workers(bool cached) {
                         arena->deallocate(large, 24576, 4096);
                         arena->deallocate(small, 384, 128);
                         for (std::size_t i = 0; i < pending.size(); ++i) {
-                            pending[i] = i % 3 ? scheduler.submit(i % 2, answer)
-                                               : scheduler.submit(i % 2, answer());
+                            pending[i] = scheduler.submit(i % 2, answer);
                         }
                         if (round % 2) {
-                            for (auto item : co_await rt::when_all(std::move(pending))) {
+                            for (auto item : co_await rt::when_all{std::move(pending)}) {
                                 CHECK(item == 42);
                             }
                         } else {
@@ -139,6 +142,8 @@ void check_workers(bool cached) {
 }
 
 int main() {
-    check_workers(true);
-    check_workers(false);
+    for (std::size_t bytes : {0U, 4096U}) {
+        check_workers(true, bytes);
+        check_workers(false, bytes);
+    }
 }

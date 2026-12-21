@@ -12,6 +12,9 @@
 #include <variant>
 
 namespace okonomiyaki::runtime {
+template <class Inputs>
+struct when_all;
+
 namespace detail {
 
 template <class T>
@@ -32,7 +35,7 @@ struct queued_entry : ready_node, root_completion {
 [[noreturn]] void throw_consumed_task();
 void capture_exception(std::exception_ptr& error) noexcept;
 void* allocate_frame(std::size_t bytes);
-void free_frame(void* frame, std::size_t bytes) noexcept;
+void free_frame(std::uintptr_t tag, void* frame, std::size_t bytes) noexcept;
 
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
 // The initial resumption and every subsequent await_resume run inside the
@@ -144,12 +147,7 @@ public:
     struct promise_type;
     using handle_type = std::coroutine_handle<promise_type>;
 
-#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
     struct promise_type : detail::task_result<T>, detail::task_node {
-#else
-    struct promise_type : detail::task_result<T> {
-        detail::ready_node node;
-#endif
         detail::continuation destination;
         std::exception_ptr error;
 
@@ -157,25 +155,44 @@ public:
             return !std::holds_alternative<std::monostate>(destination);
         }
 
+        void bind(detail::frame_chain* execution) noexcept {
+            // Direct awaits already have the right chain. A pooled task
+            // can join the current chain and a when_all branch can leave it.
+            if (chain != execution) [[unlikely]] {
+                detail::require_frame_order(!chain || chain == detail::dispatcher.chain);
+                chain = execution;
+            }
+        }
+
         static void* operator new(std::size_t size) {
-            auto* cache = detail::dispatcher.frames;
+            if (auto* chain = detail::dispatcher.chain) {
+                if (auto* ptr = chain->allocate(size)) [[likely]] {
+                    return ptr;
+                }
+            }
+            auto* cache = detail::dispatcher.frame_cache;
             if (detail::frame_slots::accepts(size) && cache) [[likely]] {
-                if (auto* ptr = cache->slots.slot(size).take()) [[likely]] {
-                    ++cache->slots.hits;
+                if (auto* ptr = cache->slots.take(size)) [[likely]] {
                     return ptr;
                 }
             }
             return detail::allocate_frame(size);
         }
-        static void operator delete(void* ptr, std::size_t size) noexcept {
-            auto* cache = detail::dispatcher.frames;
-            if (detail::frame_slots::accepts(size) && cache) [[likely]] {
-                if (detail::frame_owner(ptr, size) == cache &&
-                    cache->slots.slot(size).put(ptr, cache->slots.extra_limit)) [[likely]] {
+        // Keep the sized cache lookup in the coroutine destruction path.
+        [[gnu::always_inline]] static void operator delete(void* ptr, std::size_t size) noexcept {
+            const auto tag = detail::frame_tag(ptr, size);
+            if (tag & 1) {
+                detail::frame_chain::pop(ptr, size, tag);
+                return;
+            }
+            auto* cache = detail::dispatcher.frame_cache;
+            if (tag == reinterpret_cast<std::uintptr_t>(cache) && cache &&
+                detail::frame_slots::accepts(size)) [[likely]] {
+                if (cache->slots.put(ptr, size)) [[likely]] {
                     return;
                 }
             }
-            detail::free_frame(ptr, size);
+            detail::free_frame(tag, ptr, size);
         }
 
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
@@ -184,6 +201,9 @@ public:
         task get_return_object() noexcept {
             auto handle = handle_type::from_promise(*this);
             node.handle = handle;
+            // A spill is an allocation detail. The same task must obey the
+            // same ownership rules regardless of how much room was left.
+            chain = detail::dispatcher.chain;
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
             record_callers(__builtin_frame_address(0));
 #endif
@@ -219,8 +239,7 @@ public:
         }
 
         template <class Inputs>
-        detail::when_all_awaiter<Inputs>
-        await_transform(detail::when_all_awaiter<Inputs>&& group) const noexcept {
+        when_all<Inputs>&& await_transform(when_all<Inputs>&& group) const noexcept {
             return std::move(group);
         }
     };
@@ -246,6 +265,7 @@ public:
             detail::throw_consumed_task();
         }
         handle_.promise().destination = parent;
+        handle_.promise().bind(detail::dispatcher.chain);
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
         if (auto* stack = detail::dispatcher.stack) [[likely]] {
             auto& node = handle_.promise().node;
@@ -300,6 +320,7 @@ public:
         }
         auto& child = child_.handle_.promise();
         child.destination = &parent.promise().node;
+        child.bind(dispatcher.chain);
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
         child.node.parent = &parent.promise().node;
 #endif

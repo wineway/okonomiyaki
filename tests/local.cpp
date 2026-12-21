@@ -21,7 +21,7 @@ rt::task<std::unique_ptr<int>> record(std::vector<int>& trace, std::shared_ptr<i
     co_return std::make_unique<int>(*value);
 }
 
-rt::task<> check_prebuilt(rt::scheduler& scheduler) {
+rt::task<> check_capture_lifetime(rt::scheduler& scheduler) {
     std::vector<int> trace;
     auto first = scheduler.submit(0, [&]() -> rt::task<> {
         trace.push_back(1);
@@ -29,8 +29,11 @@ rt::task<> check_prebuilt(rt::scheduler& scheduler) {
     });
     auto value = std::make_shared<int>(2);
     std::weak_ptr<int> lifetime = value;
-    auto second = scheduler.submit(0, record(trace, std::move(value)));
-    scheduler.submit(0, record(trace, std::make_shared<int>(3))); // Discard before launch.
+    auto second = scheduler.submit(0, [&trace, value = std::move(value)]() mutable {
+        return record(trace, std::move(value));
+    });
+    // Discard before launch.
+    scheduler.submit(0, [&trace] { return record(trace, std::make_shared<int>(3)); });
     CHECK(trace.empty() && !second.is_ready());
     co_await rt::this_shard::yield();
     CHECK(!lifetime.expired());
@@ -106,8 +109,11 @@ rt::task<> check_errors(rt::scheduler& scheduler) {
     } catch (const std::overflow_error&) {
     }
     auto work = answer();
-    auto valid = scheduler.submit(0, std::move(work));
-    auto invalid = scheduler.submit(0, std::move(work));
+    auto take = [&work] {
+        return std::move(work);
+    };
+    auto valid = scheduler.submit(0, take);
+    auto invalid = scheduler.submit(0, take);
     try {
         co_await std::move(invalid);
         CHECK(false);
@@ -133,31 +139,35 @@ void check_escape(bool pooled) {
     {
         rt::scheduler scheduler{2, options};
         rt::promise<int> first;
-        std::future<int> standard = scheduler.submit(0, start(scheduler, first.get_future())).get();
+        std::future<int> standard =
+            scheduler.submit(0, [&] { return start(scheduler, first.get_future()); }).get();
         first.set_value(10);
         CHECK(standard.get() == 10);
 
         rt::promise<int> second;
-        auto remote = scheduler.submit(0, start(scheduler, second.get_future())).get();
+        auto remote =
+            scheduler.submit(0, [&] { return start(scheduler, second.get_future()); }).get();
         auto consumer = scheduler.submit(1, [f = std::move(remote)]() mutable -> rt::task<int> {
             const auto value = co_await std::move(f);
             CHECK(rt::this_shard::id() == 1);
             co_return value;
         });
-        scheduler.submit(1, answer()).get(); // Ensure the foreign waiter is suspended.
+        scheduler.submit(1, answer).get(); // Ensure the foreign waiter is suspended.
         second.set_value(32);
         CHECK(consumer.get() == 32);
 
         rt::promise<int> third;
-        escaped = scheduler.submit(0, start(scheduler, third.get_future())).get();
+        escaped = scheduler.submit(0, [&] { return start(scheduler, third.get_future()); }).get();
         CHECK(!escaped.is_ready());
         third.set_value(42);
     }
     CHECK(escaped.get() == 42);
 }
 
-void check_shutdown(bool prebuilt) {
-    rt::scheduler scheduler{1};
+void check_shutdown(std::size_t stack_bytes) {
+    rt::scheduler_options options;
+    options.frame_stack_bytes = stack_bytes;
+    rt::scheduler scheduler{1, options};
     rt::promise<void> release;
     std::latch waiting{1};
     auto result = scheduler.submit(0, [&]() -> rt::task<int> {
@@ -168,13 +178,8 @@ void check_shutdown(bool prebuilt) {
         auto child = [&]() -> rt::task<> {
             co_await await_release().queued();
         };
-        if (prebuilt) {
-            co_await scheduler.submit(0, child());
-        } else {
-            co_await scheduler.submit(0, child);
-        }
+        co_await scheduler.submit(0, child);
         expect_throw<std::runtime_error>([&] { scheduler.submit(0, answer); });
-        expect_throw<std::runtime_error>([&] { scheduler.submit(0, answer()); });
         co_return 42;
     });
     waiting.wait();
@@ -338,8 +343,8 @@ void check_rotation() {
                             co_await rt::this_shard::yield();
                         }
                     };
-                    auto first = scheduler.submit(0, player(0));
-                    auto second = scheduler.submit(0, player(1));
+                    auto first = scheduler.submit(0, [player] { return player(0); });
+                    auto second = scheduler.submit(0, [player] { return player(1); });
                     co_await std::move(first);
                     co_await std::move(second);
                     CHECK(turn == 8192);
@@ -413,15 +418,15 @@ int main() {
     check_yield_without_worker();
     {
         rt::scheduler scheduler{1};
-        scheduler.submit(0, check_prebuilt(scheduler)).get();
-        scheduler.submit(0, check_fifo(scheduler)).get();
-        scheduler.submit(0, check_errors(scheduler)).get();
-        scheduler.submit(0, check_queued(scheduler)).get();
+        scheduler.submit(0, [&] { return check_capture_lifetime(scheduler); }).get();
+        scheduler.submit(0, [&] { return check_fifo(scheduler); }).get();
+        scheduler.submit(0, [&] { return check_errors(scheduler); }).get();
+        scheduler.submit(0, [&] { return check_queued(scheduler); }).get();
     }
     check_escape(false);
     check_escape(true);
-    check_shutdown(false);
-    check_shutdown(true);
+    check_shutdown(0);
+    check_shutdown(4096);
     check_turn_budget();
     check_frame_slots();
     check_last_peer();

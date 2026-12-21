@@ -117,7 +117,7 @@ void measure(rt::scheduler_options options, bool returns, std::size_t n, std::si
     rt::scheduler pool(2, options);
     results values;
     if (returns) {
-        values = pool.submit(1, make_results(n)).get();
+        values = pool.submit(1, [n] { return make_results(n); }).get();
     }
     // Block only to create the backlog. Start timing on the receiver after
     // release, with every request or return already visible to that shard.
@@ -129,7 +129,7 @@ void measure(rt::scheduler_options options, bool returns, std::size_t n, std::si
     });
     entered.wait();
     try {
-        pool.submit(0, publish(pool, sample, values, options.batch_size)).get();
+        pool.submit(0, [&] { return publish(pool, sample, values, options.batch_size); }).get();
     } catch (...) {
         release.count_down();
         throw;

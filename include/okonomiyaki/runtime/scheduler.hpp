@@ -68,19 +68,22 @@ struct queued_job final : queued_entry, result_state<T> {
     }
 };
 
-// A local prebuilt task already owns a ready node in its frame.
-template <class T>
-struct prebuilt_job final : root_completion, result_state<T> {
-    explicit prebuilt_job(worker_context& local) noexcept
-        : result_state<T>(phase::queued, &local) {}
-};
-
 // A record makes a round trip. The destination owns it from request
 // publication to reply publication. Only the origin deallocates it.
 struct message {
     void (*process)(message*) noexcept;
-    message* next = nullptr;
+    // Between dequeueing the request and enqueueing the reply, the target
+    // owns the link exclusively. Reuse it without touching the origin's Future.
+    union {
+        message* next;
+        frame_chain chain;
+    };
     std::size_t origin = 0;
+
+    explicit message(decltype(process) handler = nullptr) noexcept
+        : process(handler), next(nullptr) {}
+
+    frame_chain* start_chain() noexcept { return std::construct_at(&chain); }
 };
 
 template <class Factory, class T>
@@ -98,6 +101,9 @@ struct remote_job final : message, root_completion {
 std::pmr::memory_resource* job_resource() noexcept;
 void respond(message& job) noexcept;
 } // namespace detail
+
+// Select frame allocation for one submitted root and its local descendants.
+enum class frame_stack_mode { scheduler_default, enabled, disabled };
 
 struct scheduler_options {
     std::size_t ring_capacity = 128;
@@ -117,6 +123,9 @@ struct scheduler_options {
     // Fixed bytes per worker after CPU and NUMA placement. Must be a positive
     // multiple of shard_resource::page_size. Exhaustion throws std::bad_alloc.
     std::size_t memory_per_shard = 16 * 1024 * 1024;
+    // Nonzero enables stacks by default and sets the bytes per chain. With
+    // zero, explicitly enabled roots use up to 32 KiB of the shard budget.
+    std::size_t frame_stack_bytes = 0;
 };
 
 struct transport_stats {
@@ -142,9 +151,11 @@ struct transport_stats {
 };
 
 struct frame_pool_stats {
-    std::size_t requests = 0;
-    std::size_t hits = 0;
-    std::size_t cached = 0;
+    std::size_t requests = 0;          // Includes frames served by a stack.
+    std::size_t hits = 0;              // Exact-size cache hits.
+    std::size_t cached = 0;            // Individual frames in the cache.
+    std::size_t stack_allocations = 0; // Whole blocks acquired from the arena.
+    std::size_t stack_frames = 0;      // Successful pushes, including root frames.
 };
 
 namespace this_shard {
@@ -166,8 +177,10 @@ public:
 
     [[nodiscard]] std::size_t shard_count() const noexcept { return count_; }
 
-    // Invoke the factory on the target shard and keep its captures alive across suspension.
-    template <detail::task_factory Factory>
+    // Accept a factory so the target shard selects its own chain before
+    // creating the root frame. Captures stay alive across suspension.
+    template <frame_stack_mode Mode = frame_stack_mode::scheduler_default,
+              detail::task_factory Factory>
     auto submit(std::size_t shard_id, Factory factory) {
         using result_type = typename std::invoke_result_t<Factory&>::value_type;
         if (shard_id >= count_) [[unlikely]] {
@@ -186,7 +199,8 @@ public:
             future<result_type> result{*completion};
             auto* request =
                 std::pmr::polymorphic_allocator<>{detail::job_resource()}.new_object<job>(
-                    &start_remote<Factory, result_type>, std::move(factory), completion.get());
+                    &start_remote<Mode, Factory, result_type>, std::move(factory),
+                    completion.get());
             completion.release(); // The reply now owns the producer reference.
             send(shard_id, *request, false);
             return result;
@@ -195,8 +209,8 @@ public:
         using job = detail::queued_job<Factory, result_type>;
         auto* local = own && worker->id == shard_id ? worker : nullptr;
         auto item = detail::make_state<job>(std::move(factory), local);
-        item->launch = &launch_queued<Factory, result_type>;
-        item->complete = &complete_queued<job, result_type>;
+        item->launch = &launch_queued<Mode, Factory, result_type>;
+        item->complete = &complete_queued<Factory, result_type>;
         future<result_type> result{*item};
         if (local) {
             detail::dispatcher.enqueue(*item);
@@ -208,29 +222,10 @@ public:
         return result;
     }
 
-    template <class T>
-    future<T> submit(std::size_t shard_id, task<T> work) {
-        auto* worker = detail::dispatcher.worker;
-        if (worker && worker->owner == this && worker->id == shard_id && work.handle_ &&
-            !work.handle_.promise().started()) [[likely]] {
-            if (!accepting_.load(std::memory_order_acquire)) [[unlikely]] {
-                throw std::runtime_error("scheduler is closed");
-            }
-            using job = detail::prebuilt_job<T>;
-            auto item = detail::make_state<job>(*worker);
-            item->complete = &complete_queued<job, T>;
-            auto& promise = std::exchange(work.handle_, {}).promise();
-            promise.destination = static_cast<detail::root_completion*>(item.get());
-            detail::dispatcher.enqueue(promise.node);
-            return future<T>{*item.release()};
-        }
-        // Preserve remote routing and report a consumed task through its Future.
-        return submit(shard_id, [work = std::move(work)]() mutable { return std::move(work); });
-    }
-
     // External producers can reserve a whole FIFO range in one operation.
     // Each job owns its own copy of the callable, including across suspension.
-    template <detail::task_factory<std::size_t&> Factory>
+    template <frame_stack_mode Mode = frame_stack_mode::scheduler_default,
+              detail::task_factory<std::size_t&> Factory>
         requires std::copy_constructible<Factory>
     auto submit_external_batch(std::size_t shard_id, std::size_t count, Factory factory) {
         using result_type = typename std::invoke_result_t<Factory&, std::size_t&>::value_type;
@@ -258,8 +253,8 @@ public:
                 using bound = decltype(fn);
                 using job = detail::queued_job<bound, result_type>;
                 auto item = detail::make_state<job>(std::move(fn));
-                item->launch = &launch_queued<bound, result_type>;
-                item->complete = &complete_queued<job, result_type>;
+                item->launch = &launch_queued<Mode, bound, result_type>;
+                item->complete = &complete_queued<bound, result_type>;
                 results.push_back(future<result_type>{*item});
                 if (last) {
                     std::construct_at(&last->inbound, item.get());
@@ -286,25 +281,37 @@ public:
     void shutdown();
 
 private:
+    // The launch callback encodes Mode, so jobs need no extra storage.
+    template <frame_stack_mode Mode, class Job>
+    static detail::frame_chain* start_chain(Job& job) noexcept {
+        const bool enabled =
+            Mode == frame_stack_mode::enabled ||
+            (Mode == frame_stack_mode::scheduler_default && detail::dispatcher.default_frame_stack);
+        return enabled ? job.start_chain() : nullptr;
+    }
+
     template <class T>
     static void launch(task<T> work, detail::root_completion& owner) {
         if (!work.handle_ || work.handle_.promise().started()) [[unlikely]] {
             detail::throw_consumed_task();
         }
         work.handle_.promise().destination = &owner;
+        work.handle_.promise().bind(detail::dispatcher.chain);
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
         detail::dispatcher.set_current(&work.handle_.promise().node);
 #endif
         std::exchange(work.handle_, {}).resume();
     }
 
-    template <class Factory, class T>
+    template <frame_stack_mode Mode, class Factory, class T>
     static void launch_queued(detail::queued_entry* entry) noexcept {
         auto& item = *static_cast<detail::queued_job<Factory, T>*>(entry);
+        detail::dispatcher.chain = start_chain<Mode>(item);
         try {
             launch(std::invoke(item.callable()), item);
             return;
         } catch (...) {
+            detail::frame_chain::finish();
             item.store_error(std::current_exception());
         }
         item.finish_job().resume();
@@ -318,18 +325,22 @@ private:
         return work.await_resume();
     }
 
-    template <class Job, class T>
+    template <class Factory, class T>
     static std::coroutine_handle<> complete_queued(detail::root_completion* entry,
                                                    std::coroutine_handle<> frame) noexcept {
-        auto& item = *static_cast<Job*>(entry);
+        auto& item = *static_cast<detail::queued_job<Factory, T>*>(entry);
         try {
             if constexpr (std::is_void_v<T>) {
                 take_result<T>(frame);
+                detail::frame_chain::finish();
                 item.store_value();
             } else {
-                item.store_value(take_result<T>(frame));
+                T value = take_result<T>(frame);
+                detail::frame_chain::finish();
+                item.store_value(std::move(value));
             }
         } catch (...) {
+            detail::frame_chain::finish();
             item.store_error(std::current_exception());
         }
         return item.finish_job();
@@ -359,6 +370,7 @@ private:
 
     template <class Factory, class T>
     static void reply(detail::remote_job<Factory, T>* job) noexcept {
+        detail::frame_chain::finish();
         job->process = &finish_remote<Factory, T>;
         detail::respond(*job);
     }
@@ -381,12 +393,14 @@ private:
         return std::noop_coroutine();
     }
 
-    template <class Factory, class T>
+    template <frame_stack_mode Mode, class Factory, class T>
     static void start_remote(detail::message* item) noexcept {
         auto* job = static_cast<detail::remote_job<Factory, T>*>(item);
         job->complete = &complete_remote<Factory, T>;
+        detail::dispatcher.chain = start_chain<Mode>(*job);
         try {
             launch(std::invoke(std::get<0>(job->payload)), *job);
+            detail::dispatcher.chain = nullptr;
         } catch (...) {
             job->payload.template emplace<2>(std::current_exception());
             reply(job);

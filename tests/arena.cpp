@@ -16,6 +16,7 @@ using rt::this_shard::memory_stats;
 using rt::this_shard::resource;
 using rt::this_shard::transport;
 constexpr std::size_t capacity = 128 * 1024;
+constexpr auto page = okonomiyaki::memory::shard_resource::page_size;
 
 rt::task<int> answer() {
     co_await rt::this_shard::yield();
@@ -64,8 +65,8 @@ void check_startup() {
     }
 }
 
-// Prebuild the outer frame on the caller so the worker starts with its full
-// capacity. Even disabling individual caches cannot bypass the arena limit.
+// Reserve one page for the root stack. Even disabling individual caches
+// cannot bypass the limit on the remaining arena capacity.
 rt::task<> exhaust(rt::scheduler& scheduler, rt::future<void> release, std::latch& entered) {
     auto* region = resource()->allocate(capacity);
     expect_throw<std::bad_alloc>([] { (void)resource()->allocate(1); });
@@ -76,32 +77,33 @@ rt::task<> exhaust(rt::scheduler& scheduler, rt::future<void> release, std::latc
     entered.count_down();
     co_await std::move(release);
     resource()->deallocate(region, capacity);
-    CHECK(memory_stats().used_bytes == 0);
-    CHECK(co_await scheduler.submit(0, answer) == 42);
+    CHECK(memory_stats().used_bytes == page);
+    CHECK(co_await scheduler.submit<rt::frame_stack_mode::disabled>(0, answer) == 42);
     CHECK(co_await scheduler.submit(1, answer) == 42);
 }
 
-rt::task<> check_pressure(rt::scheduler& scheduler) {
-    // No outstanding local frames or results at the point of pressure.
-    CHECK(co_await answer() == 42);
-    CHECK(co_await scheduler.submit(1, answer) == 42);
+rt::task<int> check_pressure() {
+    // The factory can reclaim both caches before creating its root frame.
     CHECK(rt::this_shard::frame_stats().cached > 0);
-    auto* all = resource()->allocate(capacity);
+    const auto bytes = memory_stats().capacity_bytes;
+    auto* all = resource()->allocate(bytes);
     CHECK(rt::this_shard::frame_stats().cached == 0);
-    resource()->deallocate(all, capacity);
+    resource()->deallocate(all, bytes);
     CHECK(memory_stats().used_bytes == 0);
-    CHECK(co_await answer() == 42);
+    return answer();
 }
 
 void check_isolation(bool cached) {
     rt::scheduler_options options;
-    options.memory_per_shard = capacity;
+    options.memory_per_shard = capacity + page;
+    options.frame_stack_bytes = page;
     options.pool_future_states = options.pool_remote_tasks = cached;
     options.frames_per_size = cached ? 64 : 0;
     rt::scheduler scheduler{2, options};
     rt::promise<void> release;
     std::latch entered{1};
-    auto busy = scheduler.submit(0, exhaust(scheduler, release.get_future(), entered));
+    auto busy =
+        scheduler.submit(0, [&] { return exhaust(scheduler, release.get_future(), entered); });
     entered.wait();
     // Factory creation on the exhausted shard fails through the Future.
     expect_throw<std::bad_alloc>([&] { scheduler.submit(0, answer).get(); });
@@ -109,41 +111,38 @@ void check_isolation(bool cached) {
     release.set_value();
     busy.get();
     if (cached) {
-        scheduler.submit(0, check_pressure(scheduler)).get();
+        CHECK(scheduler.submit(0, check_pressure).get() == 42);
     }
 }
 
-// Prebuild every frame externally so only the result records consume the
-// worker's one page. The next submission must fail without disturbing them.
-void check_prebuilt_capacity() {
-    constexpr auto page = okonomiyaki::memory::shard_resource::page_size;
-    constexpr auto bytes = sizeof(rt::detail::prebuilt_job<std::size_t>);
-    constexpr auto count = page / std::bit_ceil(bytes);
-    std::vector<rt::task<std::size_t>> jobs;
-    auto make = [](std::size_t value) -> rt::task<std::size_t> {
-        co_return value;
+// The submitting root holds one page. Fill the other with queued factories.
+// Their frames must only be created once the submitting root has completed.
+void check_factory_capacity() {
+    auto make = []() -> rt::task<int> {
+        co_return 42;
     };
-    for (std::size_t i = 0; i <= count; ++i) {
-        jobs.push_back(make(i));
-    }
+    using job = rt::detail::queued_job<decltype(make), int>;
+    constexpr auto count = page / std::bit_ceil(sizeof(job));
+    std::array<rt::future<int>, count> pending;
     rt::scheduler_options options;
-    options.memory_per_shard = page;
+    options.memory_per_shard = 2 * page;
+    options.frame_stack_bytes = page;
     rt::scheduler scheduler{1, options};
-    auto submit_all = [&]() -> rt::task<> {
-        std::array<rt::future<std::size_t>, count> pending;
-        for (std::size_t i = 0; i < count; ++i) {
-            pending[i] = scheduler.submit(0, std::move(jobs[i]));
-        }
-        CHECK(memory_stats().used_bytes == page);
-        expect_throw<std::bad_alloc>([&] { scheduler.submit(0, std::move(jobs.back())); });
-        for (std::size_t i = 0; i < count; ++i) {
-            CHECK(co_await std::move(pending[i]) == i);
-        }
-        auto* whole = resource()->allocate(page);
-        resource()->deallocate(whole, page);
-        CHECK(memory_stats().used_bytes == 0);
-    };
-    scheduler.submit(0, submit_all()).get();
+    scheduler
+        .submit(0,
+                [&]() -> rt::task<> {
+                    for (auto& result : pending) {
+                        result = scheduler.submit(0, make);
+                    }
+                    CHECK(memory_stats().used_bytes == 2 * page);
+                    expect_throw<std::bad_alloc>([&] { scheduler.submit(0, make); });
+                    CHECK(rt::this_shard::frame_stats().requests == 1);
+                    co_return;
+                })
+        .get();
+    for (auto& result : pending) {
+        CHECK(result.get() == 42);
+    }
 }
 
 void check_migration(std::size_t ring_capacity) {
@@ -154,7 +153,11 @@ void check_migration(std::size_t ring_capacity) {
     rt::scheduler scheduler{2, options};
     auto result = scheduler.submit(0, [&]() -> rt::task<> {
         for (int i = 0; i < 64; ++i) {
-            CHECK(co_await scheduler.submit(1, answer()) == 42);
+            // Move a pooled child to the other shard, where the new root awaits it.
+            auto remote = scheduler.submit(1, [child = answer()]() mutable -> rt::task<int> {
+                co_return co_await std::move(child);
+            });
+            CHECK(co_await std::move(remote) == 42);
         }
         while (transport().frames_reclaimed < 64) {
             co_await rt::this_shard::yield();
@@ -194,7 +197,8 @@ void check_late_returns() {
     // A new scheduler has the same shard ids but distinct arena identities.
     {
         rt::scheduler next{2};
-        CHECK(next.submit(1, std::move(frames[0])).get() == 42);
+        CHECK(next.submit(1, [&]() -> rt::task<int> { co_return co_await std::move(frames[0]); })
+                  .get() == 42);
         CHECK(next.submit(1, []() -> rt::task<std::size_t> { co_return transport().remote_frees; })
                   .get() == 0);
     }
@@ -216,7 +220,7 @@ int main() {
     check_startup();
     check_isolation(true);
     check_isolation(false);
-    check_prebuilt_capacity();
+    check_factory_capacity();
     check_migration(128);
     check_migration(0);
     check_late_returns();

@@ -55,7 +55,7 @@ inline int measure(int argc, char** argv, rt::task<> (*run)(rt::scheduler&)) {
     std::cout << std::fixed << std::setprecision(4)
               << "workload,operations,ns_per_op,frame_requests,frame_misses,future_allocations\n";
     rt::scheduler scheduler{1, options};
-    scheduler.submit(0, run(scheduler)).get();
+    scheduler.submit(0, [&] { return run(scheduler); }).get();
     return 0;
 }
 } // namespace local_bench

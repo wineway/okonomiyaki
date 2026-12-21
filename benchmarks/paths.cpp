@@ -73,7 +73,7 @@ void count_transport(rt::scheduler_options options) {
         profile.pool_future_states = name != "no_states";
         profile.pool_remote_tasks = name != "no_jobs";
         rt::scheduler scheduler{2, profile};
-        scheduler.submit(0, exchange(scheduler, 64)).get();
+        scheduler.submit(0, [&] { return exchange(scheduler, 64); }).get();
         auto snapshot = []() -> rt::task<rt::transport_stats> {
             co_return rt::this_shard::transport();
         };
@@ -118,10 +118,10 @@ int main(int argc, char** argv) {
                 options.spin_limit = 0;
             }
             rt::scheduler scheduler{2, options};
-            scheduler.submit(0, exchange(scheduler, 64)).get();
+            scheduler.submit(0, [&] { return exchange(scheduler, 64); }).get();
             const auto frames = scheduler.submit(0, nested).get();
-            const auto single = scheduler.submit(0, exchange(scheduler, 1)).get();
-            const auto batch = scheduler.submit(0, exchange(scheduler, 64)).get();
+            const auto single = scheduler.submit(0, [&] { return exchange(scheduler, 1); }).get();
+            const auto batch = scheduler.submit(0, [&] { return exchange(scheduler, 64); }).get();
             std::cout << round + 1 << ',' << names[mode] << ',' << frames.ns << ','
                       << frames.requests << ',' << frames.hits << ',' << single << ',' << batch
                       << std::endl;

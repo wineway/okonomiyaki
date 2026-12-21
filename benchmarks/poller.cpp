@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
             return list;
         };
         rt::scheduler scheduler{1, options};
-        const auto result = scheduler.submit(0, measure(source)).get();
+        const auto result = scheduler.submit(0, [&] { return measure(source); }).get();
         scheduler.shutdown();
         std::cout << count << ',' << result.idle_ns << ',' << result.p50_ns << ',' << result.p99_ns
                   << '\n';

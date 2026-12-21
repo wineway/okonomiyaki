@@ -64,9 +64,11 @@ int main() {
 `inbox_budget` 控制接入速度，不限制提交总数或提供背压，也不改变分片内直接提交和默认 SPSC 通信。
 
 - `scheduler{n}` 启动 `n` 个分片，编号从 0 开始。`this_shard::id()` 返回当前编号。
-- `submit(id, factory)` 在目标分片调用工厂，并让工厂及其值捕获存活到协程结束。
-  也可以用 `submit(id, increment(41))` 提交已创建的惰性任务。带捕获的协程
-  lambda 应直接作为工厂传入，避免临时闭包提前销毁。
+- `submit(id, factory)` 只接受工厂。`factory()` 必须返回 `rt::task<T>`，直接传入 `task` 会编译失败。
+  无参协程函数可直接传给 `scheduler.submit(0, run)`。需要传参时写 `scheduler.submit(0, [x] { return increment(x); })`。
+  调度器在目标分片调用工厂，并让工厂及其值捕获存活到协程结束。
+  带捕获的协程 lambda 应直接作为工厂传入，避免临时闭包提前销毁。
+  模板参数 [`rt::frame_stack_mode`](#按调用链分配协程帧) 可单独选择本次提交的帧分配方式。
 - `task<T>` 支持值和 `void`，只能移动和消费一次。使用 `co_await` 等待子任务或
   `rt::future<T>`，使用 `co_await rt::this_shard::yield()` 将当前协程放到本分片队尾。
 - `submit` 返回 `rt::future<T>`。在协程中使用 `co_await scheduler.submit(...)`
@@ -115,18 +117,21 @@ for (std::size_t i = 0; i < results.size(); ++i) {
 | --- | --- | --- |
 | 直接调用子协程 | `co_await increment(41)` | 直接进入子协程，完成后切回父协程 |
 | 在当前分片排队并立即等待 | `co_await increment(41).queued()` | 子协程启动和父协程恢复都遵守 FIFO，父协程持有子帧 |
-| 一起启动多个本地子协程 | `co_await rt::when_all(increment(1), increment(2))` | 子协程按参数顺序进入 FIFO，父协程等整组完成 |
-| 独立投递、批量提交或跨分片 | `auto f = scheduler.submit(id, increment(41));` | 调度器持有任务，结果可用 Future 稍后读取 |
+| 一起启动多个本地子协程 | `co_await rt::when_all{increment(1), increment(2)}` | 子协程按输入顺序进入 FIFO，父协程等整组完成 |
+| 独立投递或跨分片 | `auto f = scheduler.submit(id, [] { return increment(41); });` | 调度器持有独立根任务，结果可用 Future 稍后读取 |
 
 前三种调用都无需 Future。`queued()` 消费一个右值任务，等到 `co_await` 时才排队。
 对于已经命名的任务，可写 `co_await std::move(work).queued()`。子任务属于当前工作的一部分，
 关闭期间仍可完成。需要在等待前就启动任务时，先调用 `submit`，稍后再等待结果。
 
+**每次 `submit` 都创建独立的根任务**，即使目标就是当前分片。`co_await scheduler.submit(...)`
+会等待返回的 Future，两条调用链仍各自独立。提交方也可以丢弃 Future 并先结束，调度器仍会
+执行已接收的任务。此时工厂应按值捕获需要的数据，避免引用提交方已经销毁的局部变量。
+
 同分片和外部线程的 `submit(id, factory)` 将工厂、队列节点和 Future 状态放进一次分配中。工厂排到队首
-时才创建业务协程，结束时直接交付结果或异常。即使提前丢弃 Future，已接收的任务仍会执行。
+时才创建业务协程，结束时直接交付结果或异常。
 需要析构的捕获对象在任务结束后释放。平凡可析构的工厂直接内嵌在任务记录中，省去额外的存活标记。
-存放工厂的空间随共享状态回收。向当前分片提交尚未启动的 `task` 时，直接把已有帧中的
-节点加入 FIFO，只需分配结果状态。跨分片和外部线程提交仍通过原有通道投递。
+存放工厂的空间随共享状态回收。
 
 `yield()` 始终挂起当前协程。已有其他就绪任务时，当前协程排到队尾，工作线程继续执行队首任务。
 队列为空且本轮还有额度时，`await_suspend` 返回 `false`，直接恢复刚挂起的协程并扣除一次调度额度。
@@ -140,23 +145,35 @@ for (std::size_t i = 0; i < results.size(); ++i) {
 
 ```cpp
 rt::task<int> sum(rt::scheduler& scheduler) {
-    auto remote = scheduler.submit(1, increment(19));
-    auto [left, right] = co_await rt::when_all(increment(21), std::move(remote));
+    auto remote = scheduler.submit(1, [] { return increment(19); });
+    auto [left, right] = co_await rt::when_all{increment(21), std::move(remote)};
     co_return left + right;
 }
 ```
 
-`when_all` 接管输入，已命名的任务、Future、容器或等待操作都要用 `std::move` 转移。
+`when_all` 支持类模板实参推导（CTAD）。**多个输入必须用花括号**，这样
+`when_all{a(), b()}` 会先调用 `a()` 再调用 `b()`。圆括号写法 `when_all(a(), b())` 无法编译。
+使用[连续帧栈](#按调用链分配协程帧)时，预先创建的栈内任务也要按创建顺序传入。
+已命名的任务、Future、容器和等待组都要用 `std::move` 转移所有权。
+可以移动构造新的等待组，不能用移动赋值覆盖已有的任务组。
+
+```cpp
+auto first = increment(1);
+auto second = increment(2);
+rt::when_all group{std::move(first), std::move(second)};
+auto [a, b] = co_await std::move(group);
+```
+
 到 `co_await` 时，本地子任务才一起入队，在当前分片上协作执行。已提交的 Future 继续在原来的
 分片推进。组内复用子任务已有的队列节点，等待 Future 时整组只用一个通知节点，
-无需为每项再创建 Future 或辅助协程。空组和全部就绪的 Future 直接返回。
+无需为每项再创建 Future 或辅助协程。空组 `when_all{}` 和全部就绪的 Future 直接返回。
 
 | 输入 | 按输入顺序返回的结果 |
 | --- | --- |
-| 多个 `rt::task<T>` 或 `rt::future<T>`，类型可以不同 | `std::tuple`，其中 `void` 对应 `std::monostate` |
+| 一个或多个 `rt::task<T>` 或 `rt::future<T>`，类型可以不同 | `std::tuple`，其中 `void` 对应 `std::monostate` |
 | 同类型的 `std::array` | 等长的 `std::array<T, N>` |
 | 同类型的 `std::vector` | `std::vector<T>`，沿用输入的分配器并重绑定到 `T` |
-| 其他同类型的右值输入范围 | 调用时将元素移入自有存储，返回 `std::vector<T>` |
+| 其他同类型的右值输入范围 | 构造等待组时将元素移入自有存储，返回 `std::vector<T>` |
 | 无参数，或结果类型全部为 `void` | `void` |
 
 成员执行失败时，仍会等其余成员完成，再按输入顺序抛出遇到的第一个异常。组内没有自动取消或
@@ -217,9 +234,9 @@ PMR 容器和结果都要留在所属分片。
 本轮中新到的外部归还要等下一轮才能复用，休眠时可以等到下次唤醒或关闭。
 长时间持有执行权的任务可用 `co_await rt::this_shard::yield()` 让调度器继续接收归还。
 
-分片退出后，仍在使用的 Future、Promise 或惰性协程帧会保留原分片的整份内存区，直到最后一个对象归还。
+分片退出后，仍在使用的 Future、Promise 或独立分配的惰性协程帧会保留原分片的整份内存区，直到最后一个对象归还。
 后续释放者通过 CAS 接管空闲池，同一时间只有一个线程操作分配器，其余线程仍向原子链表归还。
-因此 Future 可以在调度器销毁后取回结果，未启动的任务也能迁移到其他调度器。
+因此 Future 可以在调度器销毁后取回结果，在关闭帧栈时创建的惰性任务也能迁移到其他调度器。
 
 外部提交、归还和接收归还这三条路径均已移除项目内的互斥锁。目标平台需要支持无锁指针原子操作。
 `shutdown()` 仍通过 `std::call_once` 协调多个关闭调用，空闲休眠和外部阻塞等待仍可进入系统等待。
@@ -332,6 +349,7 @@ void example_placement() {
 | `spin_limit` | 512 | 无活跃 Poller 时空闲自旋的最大循环次数。短等待命中时增加预算，休眠后减少预算。0 直接进入原子等待 |
 | `make_pollers` | 空 | 每分片的外部事件源工厂。返回空列表的分片可休眠 |
 | `frames_per_size` | 64 | 每个分片、每种帧大小的缓存上限，0 关闭缓存 |
+| `frame_stack_bytes` | 0 | 每条调用链的[连续帧栈](#按调用链分配协程帧)字节数，计入分片预算。0 表示默认关闭 |
 | `cpus` | 空 | Linux 下每个分片绑定一个逻辑 CPU，默认沿用允许的 CPU 集合 |
 | `numa_nodes` | 空 | Linux 下每个分片限制在指定节点的允许 CPU 上，接收队列在绑定后由工作线程分配 |
 | `prefer_numa_memory` | false | 要求设置 `numa_nodes`，通过 [Linux MPOL_PREFERRED](https://man7.org/linux/man-pages/man2/set_mempolicy.2.html) 设置线程首选内存节点，内存不足时允许回退 |
@@ -379,7 +397,7 @@ int main() {
   `this_shard::resource()` 的 PMR 对象**共用本分片预算**。关闭各项专用缓存仍使用这份预算。
   分配和本地释放只访问当前线程的元数据，无锁、无共享原子计数，不向其他分片借内存。
 - **PMR 容器及其内存须在所属分片使用和释放**。需要传递结果时可复制值或移动独立持有数据的对象。
-  Future 和未启动协程帧由运行时按原分片归还。同调度器正常运行时，跨分片释放复用 N × N SPSC 归还通道。
+  Future 和独立分配的未启动协程帧由运行时按原分片归还。同调度器正常运行时，跨分片释放复用 N × N SPSC 归还通道。
   通信和 Future 发布仍需要同步。
 - 库保留进程全局 `new` 的行为。外部线程创建的任务和状态、普通 STL 容器、
   标准 Future 桥接、异常及第三方库自己的内存管理不受该预算约束。
@@ -411,9 +429,82 @@ int main() {
 只有确定更大组能容纳请求和最坏情况下的对齐填充时，才跳过该组剩余区间。
 这样能避免反复扫描高对齐分配留下的小空洞，同时在空间紧张时仍会完整查找。
 
-协程帧另外按实际大小复用，支持按指针大小对齐且至多 1024 字节的帧。每种尺寸的第一个缓存块可直接
-取用，其余保存在链表中，两者合计受 `frames_per_size` 限制。帧尾保存原内存区指针。
-`rt::this_shard::frame_stats()` 提供本分片的请求次数、命中次数和当前缓存数量。
+默认按实际大小复用协程帧，支持大小为指针宽度整数倍且至多 1024 字节的帧。每种尺寸的第一个缓存块
+可直接取用，其余保存在链表中，两者合计受 `frames_per_size` 限制。池内帧的尾部记录负责回收的分片。
+
+### 按调用链分配协程帧
+
+深层嵌套或经常创建大帧时，可以让入口任务从目标分片申请一块定长连续内存。
+同一个调度器可以混用两种分配方式，子协程的写法不变。
+
+```cpp
+using mode = rt::frame_stack_mode;
+rt::scheduler_options options;
+options.frame_stack_bytes = 32 * 1024;  // 默认启用，每条链 32 KiB
+rt::scheduler scheduler{2, options};
+auto run = []() -> rt::task<int> {
+    co_return co_await increment(41); // 沿用开头的 increment
+};
+auto a = scheduler.submit<mode::enabled>(0, run);
+auto b = scheduler.submit<mode::disabled>(0, run);
+auto c = scheduler.submit(1, run);
+int total = a.get() + b.get() + c.get(); // 126
+```
+
+| 模板参数 | 本次提交的行为 |
+| --- | --- |
+| 省略或 `mode::scheduler_default` | 按调度器的 `frame_stack_bytes` 选择。零表示关闭，非零表示启用 |
+| `mode::enabled` | 启用连续栈。若 `frame_stack_bytes` 为零，采用 32 KiB 与 `memory_per_shard` 中较小的值 |
+| `mode::disabled` | 逐帧分配，按 `frames_per_size` 配置使用缓存 |
+
+每次 `submit` 都独立选择，新提交的根任务不会继承提交者的覆盖值。
+`submit_external_batch<mode::enabled>(id, count, factory)` 等批量调用使用同一套规则，批内每个根任务拥有独立的调用链。
+
+**启用连续栈时，栈内帧必须在原调用链上按创建的逆序销毁（LIFO）。** 推荐每条语句直接
+`co_await child()` 或 `co_await child().queued()`。需要预先创建多个任务时，可以逆序等待或交给 `when_all`。
+
+```cpp
+auto first = increment(1);
+auto second = increment(2);
+int b = co_await std::move(second); // 先释放栈顶
+int a = co_await std::move(first);
+
+auto [x, y] = co_await rt::when_all{increment(3), increment(4)};
+auto remote = scheduler.submit(1, [] { return increment(5); });
+int z = co_await std::move(remote);
+```
+
+- 普通子帧在调用时入栈。移动 `task` 只转移句柄，帧仍在原位置，仍须按创建的逆序销毁。
+  所有栈内帧都在尾部用一个指针宽度记录对齐前的栈顶。销毁时立即回退到该位置，连同对齐填充一起收回。
+  根任务结束时栈内必须没有存活的帧。
+  乱序销毁、跨调用链使用栈内帧或让栈内任务活过根任务都会触发保护。Debug 触发断言，
+  定义 `NDEBUG` 后调用 `std::terminate()`。
+- `when_all` 接管的栈内帧必须连续占据栈顶，**按创建顺序从早到晚传入**。预先创建的任务也要
+  保持这个顺序，包括数组、向量和其他范围里的任务。`std::move` 不会改变帧的位置。
+  Future 和独立分配的帧不受这个顺序约束。子任务可以任意顺序完成，等待组按输入顺序取结果，
+  再按输入逆序释放任务帧，无需按地址排序。并发分支内部新建的帧走逐帧分配器，
+  父协程恢复时继续使用自己的栈。
+- `submit` 在目标分片建立独立调用链后才调用工厂。请在工厂内创建入口任务。
+  不要捕获当前链上的任务交给另一个根，即使该帧因栈空间不足回退到了池中。
+- 需要任意顺序销毁、长期保存或跨线程转移任务时，请让创建它们的根任务使用 `mode::disabled`。
+  已创建的任务可以用 `co_await std::move(work)` 等待。
+- 第一个能放入栈的帧取得整块栈，通常就是入口帧。容量包含栈头、帧尾记录和对齐填充。
+  非零值要能容纳管理信息与最小帧，且不能超过 `memory_per_shard`。
+  栈大小达到 8 KiB 时，运行时会错开不同栈的起点，减少入口帧争用同一组
+  缓存行。起始填充小于栈容量的 1/8，最多 1984 字节。首帧放不下时会取消这段填充再试。
+- 放不下的帧单独走原分配器，后续能放下的帧仍可用栈。整块栈或单帧分配失败时抛出
+  `std::bad_alloc`。启用帧缓存时，每个分片额外保留至多一个空闲栈，内存紧张时可回收。
+  第一次成功入栈后，整块栈由当前调用链持有，弹空后也可继续使用。调用链结束时才归还整块栈。
+  `frames_per_size = 0` 关闭缓存，仍可使用连续栈。
+- `rt::this_shard::frame_stats()` 的 `requests` 包括栈内帧。`hits` 和 `cached` 只统计按尺寸
+  缓存的命中次数和当前帧数。`stack_allocations` 统计从分片内存区取得整块栈的次数，
+  `stack_frames` 统计从栈内分配的帧数，包括放在栈内的入口帧。
+
+同时挂起大量独立任务时，按在途调用链数估算总容量。例如，256 条链各用 32 KiB 栈就占用 8 MiB，
+还需为 Future 状态、栈外帧和其他分配留出空间。短调用通常已能命中小帧缓存，建议参考
+[帧分配实测](benchmarks/compare/frame_stack.md)，按业务负载复测。升级时请同时重编译运行时和使用方。
+
+### 独立使用内存池
 
 独立使用固定容量分配器时，可直接构造 `okonomiyaki::memory::shard_resource arena{1024 * 1024}`。
 也可以使用原有的按需向上游申请内存的 `local_pool_resource`。
@@ -666,10 +757,15 @@ done
 ctest --preset release -R "future|transport|budgets|poller"
 ```
 
-`ctest --preset release -R "memory|arena|worker_heap"` 检查分片容量、对齐、回收、跨线程生命期和
+`ctest --preset release -R "memory|arena|frame_stack|worker_heap"` 检查分片容量、对齐、回收、跨线程生命期和
 Linux 工作线程的全局 `new` 调用。`./build/release/okonomiyaki_memory 4` 输出不同大小、对齐和
 批量下每次分配加释放的耗时，包括单页空洞、超过缓存上限和乱序释放。
 详见[调度与分配实测](benchmarks/compare/runtime-hot.md)和[引入预分配时的对照](benchmarks/compare/memory.md)。
+
+`okonomiyaki_frame_stack [cpu [stack_bytes]]` 交替测量按尺寸缓存与连续栈，基准默认使用 32 KiB 栈。
+`nested` 在同一入口内重复调用，`submit` 每次向本分片提交一条新调用链并等待结果。
+两组均在预热后计时，输出每层调用的平均耗时、帧请求、按尺寸缓存命中和栈内分配次数。
+详见[帧分配实测与复现命令](benchmarks/compare/frame_stack.md)。
 
 `ctest --preset release -R poller` 检查轮询、公平性、排空和启动回滚。
 `./build/release/okonomiyaki_poller 4` 将分片固定到 CPU 4，省略参数可取消绑核。

@@ -8,6 +8,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <stdexcept>
+#include <type_traits>
 #include <variant>
 
 namespace okonomiyaki::runtime {
@@ -35,15 +36,23 @@ struct ready_node {
     constexpr ready_node() noexcept : inactive{} {}
 };
 
-#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
-// Only tasks need a creation trace. Inbox nodes retain the regular layout.
+class frame_chain;
+
+// Keep the sampled prefix and the non-coroutine inbox nodes unchanged.
 struct task_node {
     ready_node node;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_CALLERS
     coroutine_callers callers{};
 
     void record_callers(void* factory_frame) noexcept;
-};
 #endif
+    // A lazy task records the chain it was created in, even on overflow.
+    // Once started, the same slot selects the allocator on every resumption.
+    frame_chain* chain;
+    task_node() noexcept {}
+};
+static_assert(std::is_standard_layout_v<task_node>);
+static_assert(offsetof(task_node, node) == 0);
 
 template <class Node>
 struct intrusive_queue {
@@ -94,10 +103,13 @@ struct alignas(64) worker_context {
 
 struct dispatch_state {
     worker_context* worker = nullptr;
-    shard_storage* frames = nullptr;
+    // The cache serves roots without a stack and frames that overflow it.
+    shard_storage* frame_cache = nullptr;
     ready_queue ready{};
     std::size_t remaining = 0;
     std::size_t suspended = 0;
+    frame_chain* chain = nullptr;
+    bool default_frame_stack = false;
 
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
     coroutine_stack_page* stack = nullptr;
@@ -131,6 +143,14 @@ struct dispatch_state {
     }
 #endif
 
+    // Only nodes with a coroutine handle have a task_node enclosing them.
+    void activate(ready_node& node) noexcept {
+        chain = reinterpret_cast<task_node*>(&node)->chain;
+#ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
+        set_current(&node);
+#endif
+    }
+
     // The local FIFO stops at tail, so a new tail needs no null link.
     // Transport batches still use push() to terminate the list.
     void enqueue(ready_node& node) noexcept { ready.append({&node, &node}); }
@@ -153,13 +173,14 @@ struct dispatch_state {
 
     // Queued children and returning parents follow the same FIFO and quota.
     std::coroutine_handle<> schedule(ready_node& node) noexcept {
+        if (defer(node)) {
 #ifdef OKONOMIYAKI_ENABLE_COROUTINE_STACK
-        const bool queued = defer(node);
-        set_current(queued ? nullptr : &node);
-        return queued ? std::noop_coroutine() : node.handle;
-#else
-        return defer(node) ? std::noop_coroutine() : node.handle;
+            set_current(nullptr);
 #endif
+            return std::noop_coroutine();
+        }
+        activate(node);
+        return node.handle;
     }
 };
 

@@ -17,7 +17,7 @@ void run_shards(const cpu_list& cpus, std::string_view profile) {
     auto submit = [&](std::size_t id) {
         return scheduler.submit(1, [id]() -> rt::task<std::size_t> { co_return id; });
     };
-    scheduler.submit(0, measure_shards<rt::task>(submit)).get();
+    scheduler.submit(0, [&] { return measure_shards<rt::task>(submit); }).get();
 }
 } // namespace bench
 

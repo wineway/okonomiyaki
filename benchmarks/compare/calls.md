@@ -19,7 +19,7 @@
 | 逐次提交预建任务并等待 | 40.375 | 26.620 | −34.1% | 57.71× | 38.64× |
 | 排队后立即等待 `.queued()` | — | **8.827** | 新接口 | — | **12.75×** |
 
-**怎样选调用方式**　`co_await child(x)` 直接把控制权交给子协程，适合普通的嵌套调用。`co_await child(x).queued()` 按当前分片的 FIFO 顺序启动，返回时父协程也遵守 FIFO。在本版中，`co_await scheduler.submit(0, child(x))` 的耗时约为 `.queued()` 的 **3.02 倍**。独立 Future 支持分开提交、等待和跨线程取值，不能用 `.queued()` 代替这些用法。
+**怎样选调用方式**　`co_await child(x)` 直接把控制权交给子协程，适合普通的嵌套调用。`co_await child(x).queued()` 按当前分片的 FIFO 顺序启动，返回时父协程也遵守 FIFO。表中的预建任务提交耗时约为 `.queued()` 的 **3.02 倍**，该接口已移除。需要独立 Future 时，当前写法是 `scheduler.submit(0, [x] { return child(x); })`。
 
 [调用基准原始数据](results/calls.csv)中，旧版 `queued_child` 使用预建任务加 `submit` 实现相同的排队等待顺序，40.548 ns 为这次单独采样的结果。两版均保留 `prebuilt_submit`，方便直接比较同一接口。新版 `queued_child` 每轮请求 1,048,576 个协程帧，申请 0 个 Future 状态。预建任务加 `submit` 同样请求 1,048,576 个帧，另申请 1,048,576 个状态。这些计数包含对象池命中。
 

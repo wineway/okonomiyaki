@@ -156,7 +156,8 @@ void check_frames() {
         rt::scheduler original{1};
         return original.submit(0, []() -> rt::task<rt::task<int>> { co_return child(7); }).get();
     }();
-    CHECK(uncached.submit(0, std::move(escaped)).get() == 7);
+    CHECK(uncached.submit(0, [&]() -> rt::task<int> { co_return co_await std::move(escaped); })
+              .get() == 7);
 }
 
 void check_placement() {

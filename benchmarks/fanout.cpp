@@ -61,8 +61,10 @@ ns run(rt::scheduler& scheduler, std::size_t count, std::span<ns> samples = {}) 
     drivers.reserve(starts.size());
     for (std::size_t i = 0; i < starts.size(); ++i) {
         auto slice = samples.empty() ? samples : samples.subspan(i * count, count);
-        drivers.push_back(
-            scheduler.submit(i, drive(scheduler, starts[i].get_future(), count, slice)));
+        drivers.push_back(scheduler.submit(
+            i, [&scheduler, start = starts[i].get_future(), count, slice]() mutable {
+                return drive(scheduler, std::move(start), count, slice);
+            }));
     }
     const auto begin = bench_clock::now();
     for (auto& start : starts) {

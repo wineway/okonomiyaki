@@ -1,8 +1,9 @@
 #pragma once
 
-#include <okonomiyaki/runtime/detail/shard_storage.hpp>
+#include <okonomiyaki/runtime/detail/frame_stack.hpp>
 
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <coroutine>
 #include <exception>
@@ -62,7 +63,9 @@ struct result_state {
     shard_storage* storage;
     void (*dispose)(result_state*) noexcept;
     using result = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
-    std::variant<std::monostate, result, std::exception_ptr> outcome;
+    // An empty chain is also the pending result. A queued job can start
+    // using it directly and must finish it before writing its outcome.
+    std::variant<frame_chain, result, std::exception_ptr> outcome;
 
     // A standard promise is only instantiated when converting to std::future.
     struct receiver {
@@ -81,6 +84,11 @@ struct result_state {
 
     explicit result_state(phase initial = phase::pending, worker_context* worker = nullptr) noexcept
         : status(initial), owners(initial == phase::queued ? 2 : 1), home(worker) {}
+
+    frame_chain* start_chain() noexcept {
+        assert(outcome.index() == 0);
+        return std::get_if<0>(&outcome);
+    }
 
     void release() noexcept {
         auto mode = status.load(std::memory_order_acquire);

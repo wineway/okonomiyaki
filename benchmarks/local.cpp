@@ -72,11 +72,6 @@ rt::task<> run(rt::scheduler& scheduler) {
     co_await sample("submit_64", queued(submit(0), jobs, 64), jobs);
     co_await sample("submit_512", queued(submit(0), jobs, 512), jobs);
     co_await sample("submit_yield_64", queued(submit(1), jobs, 64), jobs);
-    auto prebuilt = [&](std::size_t id) {
-        return scheduler.submit(0, work(id, 0));
-    };
-    co_await sample("prebuilt_1", queued(prebuilt, jobs, 1), jobs);
-    co_await sample("prebuilt_64", queued(prebuilt, jobs, 64), jobs);
 }
 } // namespace
 

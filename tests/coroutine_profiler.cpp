@@ -68,7 +68,7 @@ rt::task<> sample_root() {
 }
 
 rt::task<> sample_late() {
-    co_await rt::when_all(caller_inner());
+    co_await rt::when_all{caller_inner()};
 }
 
 rt::task<> sample_relay(rt::task<> child) {
@@ -82,7 +82,7 @@ rt::task<> sample_handoff() {
 }
 
 rt::task<> sample_submit(rt::scheduler& pool) {
-    co_await pool.submit(0, caller_inner());
+    co_await pool.submit(0, caller_inner);
 }
 
 rt::task<> sample_body() {
@@ -166,9 +166,9 @@ rt::task<> unreadable_parent() {
     co_return;
 }
 
-void phase(rt::scheduler& pool, rt::task<> work) {
+void phase(rt::scheduler& pool, auto factory) {
     __atomic_store_n(&done, false, __ATOMIC_RELAXED);
-    auto result = pool.submit(0, std::move(work));
+    auto result = pool.submit(0, std::move(factory));
     std::cin.get();
     __atomic_store_n(&done, true, __ATOMIC_RELAXED);
     result.get();
@@ -188,18 +188,18 @@ int main() {
         return pollers;
     };
     rt::scheduler initial{1, options};
-    phase(initial, sample_root());
+    phase(initial, sample_root);
     {
         rt::scheduler late{1};
-        phase(late, sample_late());
+        phase(late, sample_late);
     }
-    phase(initial, sample_depth(64));
-    phase(initial, sample_depth(65));
-    phase(initial, unreadable_parent());
-    phase(initial, sample_body());
-    phase(initial, sample_native());
-    phase(initial, sample_limited());
-    phase(initial, sample_handoff());
-    phase(initial, sample_excess());
-    phase(initial, sample_submit(initial));
+    phase(initial, [] { return sample_depth(64); });
+    phase(initial, [] { return sample_depth(65); });
+    phase(initial, unreadable_parent);
+    phase(initial, sample_body);
+    phase(initial, sample_native);
+    phase(initial, sample_limited);
+    phase(initial, sample_handoff);
+    phase(initial, sample_excess);
+    phase(initial, [&] { return sample_submit(initial); });
 }
