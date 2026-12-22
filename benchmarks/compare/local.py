@@ -44,7 +44,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path,
                         help="okonomiyaki_local, okonomiyaki_ready, okonomiyaki_when_all, "
-                             "okonomiyaki_calls or okonomiyaki_memory")
+                             "okonomiyaki_spsc_queue, okonomiyaki_calls or okonomiyaki_memory")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--architecture", type=Path)
     parser.add_argument("--cpu", type=int, help="pin the worker to this CPU")

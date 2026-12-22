@@ -13,6 +13,7 @@
 #include <okonomiyaki/memory/shard_resource.hpp>
 #include <okonomiyaki/runtime/fuse.hpp>
 #include <okonomiyaki/runtime/poller.hpp>
+#include <okonomiyaki/runtime/spsc_queue.hpp>
 #include <okonomiyaki/runtime/task.hpp>
 #include <okonomiyaki/runtime/when_all.hpp>
 

@@ -70,7 +70,8 @@ int main() {
   带捕获的协程 lambda 应直接作为工厂传入，避免临时闭包提前销毁。
   模板参数 [`rt::frame_stack_mode`](#按调用链分配协程帧) 可单独选择本次提交的帧分配方式。
 - `task<T>` 支持值和 `void`，只能移动和消费一次。使用 `co_await` 等待子任务、
-  `rt::future<T>` 或 [`fuse` 组合对象](#在一个协程帧内组合-future-和同步计算)，
+  `rt::future<T>`、[有界 SPSC 队列操作](#单分片有界-spsc-队列) 或
+  [`fuse` 组合对象](#在一个协程帧内组合-future-和同步计算)，
   使用 `co_await rt::this_shard::yield()` 将当前协程放到本分片队尾。
 - `submit` 返回 `rt::future<T>`。在协程中使用 `co_await scheduler.submit(...)`
   或 `co_await std::move(result)`，完成后回到原分片。工作线程阻塞等待未完成的
@@ -138,6 +139,96 @@ for (std::size_t i = 0; i < results.size(); ++i) {
 队列为空且本轮还有额度时，`await_suspend` 返回 `false`，直接恢复刚挂起的协程并扣除一次调度额度。
 额度用完后，协程重新排队。每轮最多进行 64 次本地调度，让收件箱、跨分片消息和 Poller 都有机会推进。
 这个限额只约束调度次数，长时间计算的任务仍需主动让出执行权。
+
+### 单分片有界 SPSC 队列
+
+[`rt::spsc_queue`](include/okonomiyaki/runtime/spsc_queue.hpp) 连接同一分片上的一个生产者和一个消费者。
+队满时只挂起发送协程，队空时只挂起接收协程，工作线程可以继续调度。下面的例子用两个槽传递四个值。
+
+```cpp
+#include <okonomiyaki/runtime/scheduler.hpp>
+
+namespace rt = okonomiyaki::runtime;
+using queue = rt::spsc_queue<int, 2>;
+
+rt::task<> produce(queue& q) {
+    for (int i = 1; i <= 4; ++i) {
+        if (!(co_await q.push(i))) {
+            co_return;
+        }
+    }
+    q.close();
+}
+
+rt::task<int> consume(queue& q) {
+    int sum = 0;
+    while (auto value = co_await q.pop()) {
+        sum += *value;
+    }
+    co_return sum;
+}
+
+rt::task<int> pipeline() {
+    queue q;
+    auto [_, sum] = co_await rt::when_all{produce(q), consume(q)};
+    co_return sum;
+}
+
+int main() {
+    rt::scheduler scheduler{1};
+    return scheduler.submit(0, pipeline).get() == 10 ? 0 : 1;
+}
+```
+
+- `rt::spsc_queue<T, N> q` 内嵌 N 个槽。`rt::spsc_queue<T> q{n}` 在构造时分配一次环形缓冲区，
+  分片内使用本分片的内存区，分片外使用默认 PMR 资源。容量必须大于零。T 可只移动，移动构造和析构须不抛异常。
+- `co_await q.push(value)` 被接收后返回 `true`，队列已关闭或等待时被关闭则返回 `false`。
+  `push` 创建操作时就持有参数，执行到 `co_await` 才尝试发送。命名的操作用 `co_await std::move(op)` 消费一次。
+- `co_await q.pop()` 返回 `std::optional<T>`。消费者在等待时，生产者直接交付给它。
+  生产者在等待时，消费者取走队首后立即把待发值补入队尾。唤醒的协程排入本地 FIFO。
+  队列操作复用调用方的协程帧和就绪节点，无需额外的协程帧或 Future 状态。
+- 若 T 支持不抛异常的移动赋值，可以用 `int value; while (co_await q.pop(value)) { sum += value; }`
+  复用接收对象。成功时返回 `true`，关闭且排空时返回 `false` 并保持对象原值。
+  目标对象必须存活到等待完成。这个重载对小整数的收益因编译器而异，见[队列实测](benchmarks/compare/spsc_queue.md)。
+- `q.close()` 可重复调用，会唤醒等待者并拒绝后续发送。已接收的数据仍可按 FIFO 取完，关闭且排空后
+  `pop()` 返回 `std::nullopt`。任一端提前退出或发生异常时，应在该分片关闭队列，以免另一端一直等待。
+  `shutdown()` 等待任务完成，不会自动关闭队列。由 Poller 管理的队列可以在 `poll_phase::draining` 时关闭。
+- 在分片上创建的队列须在该分片使用和销毁。分片外创建的队列在首次执行 `co_await` 操作、
+  `consume(n)` 或 `close()` 时绑定分片。禁止跨线程并发访问。
+  跨分片收发、消费或关闭、同一端重复挂起都会抛出 `std::logic_error`。
+  队列不可复制或移动，应保持存活到双方完成，例如上面的 `when_all`。
+  队列仍有等待者或使用了分片内存区时，在所属分片以外析构会调用 `std::terminate()`。
+
+#### 零拷贝批量消费
+
+可以把上例的消费者替换为下面的函数。`peek_batch()` 直接返回指向队列元素的 `std::span<T>`，
+读完后用同步的 `consume(n)` 析构前 n 个元素并释放槽位。读取批次本身不复制或移动消息。
+
+```cpp
+rt::task<int> consume(queue& q) {
+    int sum = 0;
+    for (;;) {
+        auto batch = co_await q.peek_batch();
+        if (batch.empty()) {
+            co_return sum;
+        }
+        for (const auto& value : batch) {
+            sum += value;
+        }
+        q.consume(batch.size());
+    }
+}
+```
+
+- 队空时等到第一条消息或关闭。恢复时返回队首的最大连续区间，遇到环尾就停。
+  跨环的数据在释放第一段后再次读取。关闭后仍可读完缓冲的消息，关闭且排空时返回空视图。
+- 可以分次消费。释放后只可继续访问未消费的后缀。`consume(0)` 不做操作，超过最近一次查看的
+  剩余条数会抛出 `std::out_of_range`。再次 `peek_batch()` 刷新可消费范围，成功的单条 `pop` 结束旧视图。
+- 视图不拥有内存。持有期间须保证队列存活，并且只有一个消费者。生产者追加消息和 `close()`
+  不会改变已返回的视图。队满时，生产者要等到消费者真正释放槽位或队列关闭才能继续。
+  如果需要让消息在槽位释放后继续存活，可以先从视图中移走它。
+- 连续流量下可以把等待和更新队首的成本分摊到多条消息。容量只有一个槽时，优先用单条 `pop()`。
+  不同容量和消息大小的比较见[批量消费实测](benchmarks/compare/spsc_batch.md)。
 
 ### 在一个协程帧内组合 Future 和同步计算
 
@@ -883,6 +974,15 @@ python3 benchmarks/compare/local.py build/release/okonomiyaki_local --cpu 2 --ro
 
 ```sh
 python3 benchmarks/compare/local.py build/release/okonomiyaki_when_all --cpu 2 --rounds 15 --output build/when_all.csv
+```
+
+`okonomiyaki_spsc_queue [cpu [workload [messages]]]` 测量同分片队列的一次完整收发。
+每条消息都计入发送、消费和结果校验。可单独测量满队列发送、空队列交付和不同容量的连续传输。
+详见[单条收发优化](benchmarks/compare/spsc_queue.md)和[零拷贝批量消费](benchmarks/compare/spsc_batch.md)。
+
+```sh
+python3 benchmarks/compare/local.py build/release/okonomiyaki_spsc_queue --cpu 2 --rounds 32 --output build/spsc.csv
+build/release/okonomiyaki_spsc_queue 2 batch_64 1048576
 ```
 
 `./build/release/okonomiyaki_paths` 分别禁用 SPSC、帧缓存或工作线程自旋，测量嵌套协程

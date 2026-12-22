@@ -24,6 +24,9 @@ template <class T>
 class queued_task;
 template <class Inputs>
 class when_all_awaiter;
+enum class spsc_action;
+template <class Queue, spsc_action Action>
+class spsc_operation;
 
 // A scheduled root transfers its result directly to the owning job.
 // Nested tasks use symmetric transfer to their parent instead.
@@ -264,6 +267,12 @@ public:
         template <class Start, class Finish>
         auto await_transform(fused<Start, Finish> operation) const {
             return std::move(operation).operator co_await();
+        }
+
+        template <class Queue, detail::spsc_action Action>
+        [[gnu::always_inline]] auto
+        await_transform(detail::spsc_operation<Queue, Action>&& operation) const {
+            return std::move(operation).prepare();
         }
 
         template <class Inputs>

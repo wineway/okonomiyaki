@@ -114,6 +114,37 @@ void check_workers(bool cached, std::size_t stack_bytes) {
                     };
                     CHECK(co_await rt::fuse(remote).then(double_value) == 84);
                     CHECK(co_await rt::fuse(remote).then(double_value).as_task() == 84);
+                    rt::spsc_queue<int> queue{1};
+                    auto produce = [&]() -> rt::task<> {
+                        for (int i = 0; i < 64; ++i) {
+                            CHECK(co_await queue.push(i));
+                        }
+                        queue.close();
+                    };
+                    auto consume = [&]() -> rt::task<> {
+                        int i = 0;
+                        while (auto item = co_await queue.pop()) {
+                            CHECK(*item == i++);
+                            int next = -1;
+                            CHECK(co_await queue.pop(next));
+                            CHECK(next == i++);
+                        }
+                        CHECK(i == 64);
+                    };
+                    co_await rt::when_all{consume(), produce()};
+                    rt::spsc_queue<int, 8> ring;
+                    auto read = [&]() -> rt::task<> {
+                        auto chunk = co_await ring.peek_batch();
+                        CHECK(chunk.size() == 8 && chunk.front() == 0 && chunk.back() == 7);
+                        ring.consume(chunk.size());
+                    };
+                    auto write = [&]() -> rt::task<> {
+                        for (int i = 0; i < 8; ++i) {
+                            CHECK(co_await ring.push(i));
+                        }
+                    };
+                    co_await rt::when_all{read(), write()};
+                    CHECK(ring.empty());
                     auto [a, b] = co_await rt::when_all{answer(), answer()};
                     CHECK(a == 42 && b == 42);
                     std::pmr::vector<rt::task<int>> children{rt::this_shard::resource()};

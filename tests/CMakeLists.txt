@@ -1,4 +1,4 @@
-set(components memory arena frame_stack runtime concurrency future fuse when_all shards transport local budgets ingress batch poller)
+set(components memory arena frame_stack runtime concurrency future fuse spsc_queue spsc_batch when_all shards transport local budgets ingress batch poller)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(APPEND components worker_heap)
 endif()

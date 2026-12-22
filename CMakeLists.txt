@@ -53,6 +53,7 @@ target_sources(okonomiyaki
             include/okonomiyaki/runtime/future.hpp
             include/okonomiyaki/runtime/poller.hpp
             include/okonomiyaki/runtime/scheduler.hpp
+            include/okonomiyaki/runtime/spsc_queue.hpp
             include/okonomiyaki/runtime/task.hpp
             include/okonomiyaki/runtime/when_all.hpp
 )
@@ -141,6 +142,8 @@ if(OKONOMIYAKI_BUILD_BENCHMARKS)
     target_link_libraries(okonomiyaki_ready PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_when_all benchmarks/when_all.cpp)
     target_link_libraries(okonomiyaki_when_all PRIVATE okonomiyaki::okonomiyaki)
+    add_executable(okonomiyaki_spsc_queue benchmarks/spsc_queue.cpp)
+    target_link_libraries(okonomiyaki_spsc_queue PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_paths benchmarks/paths.cpp)
     target_link_libraries(okonomiyaki_paths PRIVATE okonomiyaki::okonomiyaki)
     add_executable(okonomiyaki_frame_stack benchmarks/frame_stack.cpp)
